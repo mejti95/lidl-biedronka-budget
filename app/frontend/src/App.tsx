@@ -4,6 +4,7 @@ import {
   BarChart3,
   CalendarClock,
   CreditCard,
+  FileBarChart2,
   FolderSync,
   LayoutDashboard,
   PiggyBank,
@@ -21,10 +22,12 @@ import { ImportView } from './components/ImportView';
 import { InvestmentsView } from './components/InvestmentsView';
 import { ProductsDashboardView } from './components/ProductsDashboardView';
 import { ReceiptsView } from './components/ReceiptsView';
+import { ReportsView } from './components/ReportsView';
 import { TransactionsView } from './components/TransactionsView';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Pulpit', icon: LayoutDashboard },
+  { id: 'reports', label: 'Raporty miesięczne', icon: FileBarChart2 },
   { id: 'products', label: 'Dashboard Produktów', icon: BarChart3 },
   { id: 'transactions', label: 'Transakcje z karty', icon: CreditCard },
   { id: 'budget', label: 'Budżet i Raty (CSV)', icon: CalendarClock },
@@ -169,6 +172,9 @@ export default function App() {
           )}
           {activeTab === 'dashboard' && (
             <DashboardView onNavigate={setActiveTab} refreshKey={refreshKey} />
+          )}
+          {activeTab === 'reports' && (
+            <ReportsView refreshKey={refreshKey} onNotify={notify} />
           )}
           {activeTab === 'products' && (
             <ProductsDashboardView refreshKey={refreshKey} />

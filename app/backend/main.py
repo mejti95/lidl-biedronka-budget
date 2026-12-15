@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -32,6 +32,7 @@ from parsers.receipts import (
     rematch_all_receipts,
     save_receipt,
 )
+from services import reports as reports_svc
 
 app = FastAPI(title="Budżet Domowy — Personal Finance & Receipts", version="1.0.0")
 
@@ -155,6 +156,19 @@ async def run_auto_sync_once() -> dict:
             res["market_quotes"] = await market_data.refresh_all_market_quotes(conn)
         except Exception as exc:
             res["market_quotes"] = {"error": str(exc)}
+
+    # Auto-generate report for the previous completed month once we're past day 1
+    now_dt = datetime.now()
+    if now_dt.day >= 2:
+        prev_ym = reports_svc.prev_month_str(now_dt.strftime("%Y-%m"))
+        with db_session() as conn:
+            exists = conn.execute("SELECT 1 FROM monthly_reports WHERE month = ?", (prev_ym,)).fetchone()
+            if not exists:
+                try:
+                    await reports_svc.generate_and_save_report(conn, prev_ym, use_ai=True)
+                    res["auto_report_generated"] = prev_ym
+                except Exception as exc:
+                    res["auto_report_error"] = str(exc)
 
     auto_sync_state["last_run"] = res["ran_at"]
     auto_sync_state["last_result"] = res
@@ -317,6 +331,16 @@ class EtfLotCreate(BaseModel):
     units: float
     buy_price: float
     notes: str = ""
+
+
+class ReportAiSummaryUpdate(BaseModel):
+    ai_summary: str
+    ai_source: str = "agent"
+
+
+class GeminiConfigUpdate(BaseModel):
+    api_key: Optional[str] = None
+    model: Optional[str] = None
 
 
 class LidlPkceStart(BaseModel):
@@ -1978,6 +2002,151 @@ def delete_investment(inv_id: int) -> dict:
     with db_session() as conn:
         conn.execute("DELETE FROM investments WHERE id = ?", (inv_id,))
         return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Monthly Summary Reports (Deterministic + Optional Gemini AI / Agent)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/reports")
+def list_monthly_reports() -> dict:
+    with db_session() as conn:
+        saved_rows = conn.execute(
+            "SELECT month, metrics_json, ai_summary, ai_source, generated_at, updated_at FROM monthly_reports ORDER BY month DESC"
+        ).fetchall()
+        saved_map = {}
+        saved_list = []
+        for r in saved_rows:
+            m = json.loads(r["metrics_json"])
+            summary_item = {
+                "month": r["month"],
+                "month_label": m.get("month_label") or reports_svc.month_label_pl(r["month"]),
+                "card_spent": (m.get("card") or {}).get("spent", 0.0),
+                "card_diff_pct": (m.get("card") or {}).get("spent_diff_pct"),
+                "groceries_spent": (m.get("groceries") or {}).get("total_spent", 0.0),
+                "groceries_discount": (m.get("groceries") or {}).get("total_discount", 0.0),
+                "has_ai_summary": bool((r["ai_summary"] or "").strip()),
+                "ai_source": r["ai_source"],
+                "updated_at": r["updated_at"],
+            }
+            saved_map[r["month"]] = summary_item
+            saved_list.append(summary_item)
+
+        # Collect all months present in either card transactions or receipts
+        months_rows = conn.execute(
+            """
+            SELECT DISTINCT ym FROM (
+                SELECT substr(tx_date, 1, 7) AS ym FROM transactions WHERE section = 'D'
+                UNION
+                SELECT substr(receipt_date, 1, 7) AS ym FROM receipts
+            ) WHERE ym IS NOT NULL AND length(ym) = 7
+            ORDER BY ym DESC
+            """
+        ).fetchall()
+        available_months = [r["ym"] for r in months_rows]
+
+        gcfg = reports_svc.get_gemini_config(conn)
+        gcfg.pop("_api_key", None)
+
+        return {
+            "reports": saved_list,
+            "available_months": available_months,
+            "gemini": gcfg,
+        }
+
+
+@app.post("/api/reports/gemini-config")
+def set_gemini_config(body: GeminiConfigUpdate) -> dict:
+    with db_session() as conn:
+        return reports_svc.save_gemini_config(conn, api_key=body.api_key, model=body.model)
+
+
+@app.delete("/api/reports/gemini-config")
+def del_gemini_config() -> dict:
+    with db_session() as conn:
+        return reports_svc.clear_gemini_config(conn)
+
+
+@app.get("/api/reports/{month}")
+def get_monthly_report(month: str) -> dict:
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM monthly_reports WHERE month = ?", (month,)
+        ).fetchone()
+        if not row:
+            # Return live preview without saving yet
+            metrics = reports_svc.build_monthly_metrics(conn, month)
+            return {
+                "month": month,
+                "saved": False,
+                "metrics": metrics,
+                "ai_summary": "",
+                "ai_source": "none",
+                "updated_at": None,
+            }
+        return {
+            "month": row["month"],
+            "saved": True,
+            "metrics": json.loads(row["metrics_json"]),
+            "ai_summary": row["ai_summary"] or "",
+            "ai_source": row["ai_source"],
+            "generated_at": row["generated_at"],
+            "updated_at": row["updated_at"],
+        }
+
+
+@app.post("/api/reports/{month}/generate")
+async def generate_monthly_report(
+    month: str,
+    use_ai: bool = Query(True),
+) -> dict:
+    with db_session() as conn:
+        return await reports_svc.generate_and_save_report(conn, month, use_ai=use_ai)
+
+
+@app.post("/api/reports/{month}/ai-summary")
+def update_report_ai_summary(month: str, body: ReportAiSummaryUpdate) -> dict:
+    with db_session() as conn:
+        row = conn.execute("SELECT month FROM monthly_reports WHERE month = ?", (month,)).fetchone()
+        if not row:
+            metrics = reports_svc.build_monthly_metrics(conn, month)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                """
+                INSERT INTO monthly_reports (month, metrics_json, ai_summary, ai_source, generated_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (month, json.dumps(metrics, ensure_ascii=False), body.ai_summary.strip(), body.ai_source, now_str, now_str),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE monthly_reports
+                SET ai_summary = ?, ai_source = ?, updated_at = datetime('now')
+                WHERE month = ?
+                """,
+                (body.ai_summary.strip(), body.ai_source, month),
+            )
+        return {"month": month, "ai_source": body.ai_source, "saved": True}
+
+
+@app.get("/api/reports/{month}/markdown")
+def export_monthly_report_markdown(month: str) -> PlainTextResponse:
+    with db_session() as conn:
+        row = conn.execute("SELECT metrics_json, ai_summary FROM monthly_reports WHERE month = ?", (month,)).fetchone()
+        if row:
+            metrics = json.loads(row["metrics_json"])
+            ai_summary = row["ai_summary"] or ""
+        else:
+            metrics = reports_svc.build_monthly_metrics(conn, month)
+            ai_summary = ""
+        md = reports_svc.render_report_markdown(metrics, ai_summary)
+        return PlainTextResponse(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="raport-{month}.md"'},
+        )
 
 
 # ---------------------------------------------------------------------------

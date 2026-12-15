@@ -206,6 +206,15 @@ CREATE TABLE IF NOT EXISTS market_quotes (
     source TEXT NOT NULL DEFAULT 'manual',
     updated_at TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS monthly_reports (
+    month TEXT PRIMARY KEY,
+    metrics_json TEXT NOT NULL,
+    ai_summary TEXT DEFAULT '',
+    ai_source TEXT NOT NULL DEFAULT 'none',
+    generated_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now'))
+);
 """
 
 DEFAULT_CATEGORIES = [
