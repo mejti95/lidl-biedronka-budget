@@ -310,6 +310,16 @@ class BiedronkaSessionConfig(BaseModel):
     receipts_url: Optional[str] = None
 
 
+class BiedronkaFillRequest(BaseModel):
+    username: str = ""
+    password: str = ""
+    remember: bool = False
+
+
+class BiedronkaTypeRequest(BaseModel):
+    text: str
+
+
 class ManualReceiptItem(BaseModel):
     name: str
     quantity: float = 1.0
@@ -1538,6 +1548,31 @@ async def biedronka_browser_scan() -> dict:
         return await biedronka_conn.trigger_browser_scan()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/connectors/biedronka/browser/fill")
+async def biedronka_browser_fill(body: BiedronkaFillRequest) -> dict:
+    with db_session() as conn:
+        return await biedronka_conn.fill_browser_credentials(
+            conn,
+            username=body.username,
+            password=body.password,
+            remember=body.remember,
+        )
+
+
+@app.post("/api/connectors/biedronka/browser/type")
+async def biedronka_browser_type(body: BiedronkaTypeRequest) -> dict:
+    try:
+        return await biedronka_conn.type_browser_text(body.text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/connectors/biedronka/credentials")
+def biedronka_clear_credentials() -> dict:
+    with db_session() as conn:
+        return biedronka_conn.clear_credentials(conn)
 
 
 @app.post("/api/connectors/biedronka/browser/stop")

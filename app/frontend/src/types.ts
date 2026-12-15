@@ -211,6 +211,8 @@ export interface ConnectorStatus {
     connected: boolean;
     has_cookie?: boolean;
     has_browser_profile?: boolean;
+    has_saved_credentials?: boolean;
+    saved_username?: string;
     session_expired?: boolean;
     last_keepalive?: string | null;
     keepalive_error?: string | null;

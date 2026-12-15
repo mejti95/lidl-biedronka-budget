@@ -52,6 +52,7 @@ class _BrowserSessionState:
         self.task: Optional[asyncio.Task] = None
         self.stop_event: Optional[asyncio.Event] = None
         self.scan_event: Optional[asyncio.Event] = None
+        self.action_queue: Optional[asyncio.Queue] = None
 
     def to_dict(self) -> dict:
         active = self.task is not None and not self.task.done()
@@ -118,11 +119,14 @@ def _merge_cookies(existing_cookie: str, response: httpx.Response) -> str:
 def get_status(conn: sqlite3.Connection) -> dict:
     cfg = _load_config(conn)
     has_cookie = bool(cfg.get("cookie") or cfg.get("bearer_token"))
+    saved_user = str(cfg.get("saved_username") or "")
     return {
         "provider": "biedronka",
         "connected": has_cookie or BIEDRONKA_PROFILE_DIR.exists(),
         "has_cookie": has_cookie,
         "has_browser_profile": BIEDRONKA_PROFILE_DIR.exists(),
+        "has_saved_credentials": bool(saved_user and cfg.get("saved_password")),
+        "saved_username": saved_user,
         "session_expired": bool(cfg.get("session_expired", False)),
         "last_keepalive": cfg.get("last_keepalive"),
         "keepalive_error": cfg.get("keepalive_error"),
@@ -131,6 +135,23 @@ def get_status(conn: sqlite3.Connection) -> dict:
         "endpoints": [BIEDRONKA_PORTAL_URL, BIEDRONKA_AUTH_REALM, BIEDRONKA_API_BASE],
         "browser": browser_state.to_dict(),
     }
+
+
+def save_credentials(conn: sqlite3.Connection, username: str, password: str) -> dict:
+    """Optionally store Biedronka login credentials locally in SQLite (never returned in plaintext)."""
+    cfg = _load_config(conn)
+    cfg["saved_username"] = username.strip()
+    cfg["saved_password"] = password
+    _save_config(conn, cfg)
+    return get_status(conn)
+
+
+def clear_credentials(conn: sqlite3.Connection) -> dict:
+    cfg = _load_config(conn)
+    cfg.pop("saved_username", None)
+    cfg.pop("saved_password", None)
+    _save_config(conn, cfg)
+    return get_status(conn)
 
 
 def disconnect(conn: sqlite3.Connection) -> None:
@@ -400,8 +421,18 @@ async def _run_biedronka_browser() -> None:
 
     stop_event = asyncio.Event()
     scan_event = asyncio.Event()
+    action_queue: asyncio.Queue = asyncio.Queue()
     browser_state.stop_event = stop_event
     browser_state.scan_event = scan_event
+    browser_state.action_queue = action_queue
+
+    # Check if user opted to save local credentials for automatic prefill
+    saved_u = ""
+    saved_p = ""
+    with db_session() as conn:
+        cfg0 = _load_config(conn)
+        saved_u = str(cfg0.get("saved_username") or "")
+        saved_p = str(cfg0.get("saved_password") or "")
 
     BIEDRONKA_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     exec_path = CHROMIUM_BIN if Path(CHROMIUM_BIN).exists() else None
@@ -512,8 +543,28 @@ async def _run_biedronka_browser() -> None:
 
             await page.goto(BIEDRONKA_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
 
+            async def _fill_fields(active_p: Any, username: str, password: str) -> str:
+                filled = []
+                if username:
+                    for sel in ("#username", "input[name='username']", "input[type='email']", "input[type='tel']", "input[type='text']"):
+                        loc = active_p.locator(sel).first
+                        if await loc.count() > 0 and await loc.is_visible():
+                            await loc.fill(username)
+                            filled.append("login")
+                            break
+                if password:
+                    for sel in ("#password", "input[name='password']", "input[type='password']"):
+                        loc = active_p.locator(sel).first
+                        if await loc.count() > 0 and await loc.is_visible():
+                            await loc.fill(password)
+                            filled.append("hasło")
+                            break
+                return ", ".join(filled)
+
             started_at = time.time()
             logged_in_recorded = False
+            auto_filled_user = False
+            auto_filled_pass = False
             while not stop_event.is_set():
                 # Auto-timeout after 10 minutes so Raspberry Pi never wastes RAM if forgotten open
                 if time.time() - started_at > 600:
@@ -525,6 +576,43 @@ async def _run_biedronka_browser() -> None:
                     active_page = context.pages[-1]
                     cur_url = active_page.url
                     browser_state.last_url = cur_url
+
+                    # Auto-prefill saved credentials when login/password inputs appear on konto.biedronka.pl
+                    if "konto.biedronka.pl" in cur_url:
+                        if saved_u and not auto_filled_user:
+                            u_loc = active_page.locator("#username, input[name='username']").first
+                            if await u_loc.count() > 0 and await u_loc.is_visible():
+                                cur_v = await u_loc.input_value()
+                                if not cur_v:
+                                    await u_loc.fill(saved_u)
+                                auto_filled_user = True
+                        if saved_p and not auto_filled_pass:
+                            p_loc = active_page.locator("#password, input[name='password'], input[type='password']").first
+                            if await p_loc.count() > 0 and await p_loc.is_visible():
+                                cur_v = await p_loc.input_value()
+                                if not cur_v:
+                                    await p_loc.fill(saved_p)
+                                auto_filled_pass = True
+
+                    # Process user-triggered fill / type actions from the web UI bar
+                    while not action_queue.empty():
+                        act = action_queue.get_nowait()
+                        kind = act.get("kind")
+                        if kind == "fill_credentials":
+                            u_val = act.get("username") or saved_u
+                            p_val = act.get("password") or saved_p
+                            if act.get("remember") and u_val and p_val:
+                                saved_u, saved_p = u_val, p_val
+                            what = await _fill_fields(active_page, u_val, p_val)
+                            if what:
+                                browser_state.message = f"Wpisano w formularzu Biedronki: {what}."
+                            else:
+                                browser_state.message = "Nie znaleziono widocznego pola loginu/hasła na bieżącym ekranie."
+                        elif kind == "type_text":
+                            txt = str(act.get("text") or "")
+                            if txt:
+                                await active_page.keyboard.type(txt, delay=15)
+                                browser_state.message = "Wysłano tekst do aktywnego pola w oknie Biedronki."
 
                     is_portal = (
                         cur_url.startswith("https://moja.biedronka.pl")
@@ -632,6 +720,34 @@ async def trigger_browser_scan() -> dict:
     if browser_state.scan_event:
         browser_state.scan_event.set()
     return browser_state.to_dict()
+
+
+async def fill_browser_credentials(
+    conn: sqlite3.Connection,
+    username: str = "",
+    password: str = "",
+    remember: bool = False,
+) -> dict:
+    if remember and username.strip() and password:
+        save_credentials(conn, username.strip(), password)
+    if browser_state.task is None or browser_state.task.done() or browser_state.action_queue is None:
+        return {"queued": False, "saved": bool(remember and username.strip() and password)}
+    await browser_state.action_queue.put(
+        {
+            "kind": "fill_credentials",
+            "username": username.strip(),
+            "password": password,
+            "remember": remember,
+        }
+    )
+    return {"queued": True, "saved": bool(remember and username.strip() and password)}
+
+
+async def type_browser_text(text: str) -> dict:
+    if browser_state.task is None or browser_state.task.done() or browser_state.action_queue is None:
+        raise ValueError("Zdalne okno logowania nie jest uruchomione.")
+    await browser_state.action_queue.put({"kind": "type_text", "text": text})
+    return {"queued": True}
 
 
 async def close_browser_login() -> dict:

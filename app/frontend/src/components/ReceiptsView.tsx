@@ -83,9 +83,13 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
   const [lidlManualRefresh, setLidlManualRefresh] = useState<string>('');
   const [lidlBusy, setLidlBusy] = useState(false);
 
-  // Biedronka direct local session state
+  // Biedronka direct local session & remote autofill state
   const [biedCookie, setBiedCookie] = useState('');
   const [biedBusy, setBiedBusy] = useState(false);
+  const [biedLoginUser, setBiedLoginUser] = useState('');
+  const [biedLoginPass, setBiedLoginPass] = useState('');
+  const [biedRemember, setBiedRemember] = useState(true);
+  const [biedQuickText, setBiedQuickText] = useState('');
 
   // Upload state
   const [uploading, setUploading] = useState(false);
@@ -220,6 +224,29 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
     } finally {
       setBiedBusy(false);
     }
+  };
+
+  const fillBiedronkaInWindow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    await api.post('/connectors/biedronka/browser/fill', {
+      username: biedLoginUser,
+      password: biedLoginPass,
+      remember: biedRemember,
+    });
+    onNotify(
+      biedRemember && biedLoginUser && biedLoginPass
+        ? 'Wysłano do okna Biedronki i zapisano lokalnie na Raspberry Pi (kolejnym razem wypełni się samo!).'
+        : 'Wysłano login / hasło do formularza Biedronki!'
+    );
+    api.get<ConnectorStatus>('/connectors/status').then(setStatus);
+  };
+
+  const sendQuickTextToWindow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!biedQuickText) return;
+    await api.post('/connectors/biedronka/browser/type', { text: biedQuickText });
+    setBiedQuickText('');
   };
 
   const scanBiedronkaBrowser = async () => {
@@ -745,7 +772,78 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
                   </div>
                 </div>
 
-                <div className="relative flex-1 bg-black">
+                  {/* Autofill-friendly Login & Password Manager Bridge */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#111827] px-4 py-2.5 text-xs">
+                    <form onSubmit={fillBiedronkaInWindow} className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        name="username"
+                        autoComplete="username"
+                        value={biedLoginUser}
+                        onChange={(e) => setBiedLoginUser(e.target.value)}
+                        placeholder={status.biedronka.saved_username || 'E-mail / nr tel. Biedronka'}
+                        className="w-44 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+                      />
+                      <input
+                        type="password"
+                        name="password"
+                        autoComplete="current-password"
+                        value={biedLoginPass}
+                        onChange={(e) => setBiedLoginPass(e.target.value)}
+                        placeholder={
+                          status.biedronka.has_saved_credentials
+                            ? '•••••••• (zapisane na Pi)'
+                            : 'Hasło (menedżer haseł podpowie)'
+                        }
+                        className="w-48 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+                      />
+                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={biedRemember}
+                          onChange={(e) => setBiedRemember(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-emerald-500"
+                        />
+                        Zapamiętaj na Pi
+                      </label>
+                      <button
+                        type="submit"
+                        className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                      >
+                        Wypełnij w oknie
+                      </button>
+                      {status.biedronka.has_saved_credentials && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.delete('/connectors/biedronka/credentials');
+                            onNotify('Usunięto zapisane dane logowania Biedronki z bazy Pi.');
+                            api.get<ConnectorStatus>('/connectors/status').then(setStatus);
+                          }}
+                          className="text-[11px] text-slate-400 underline hover:text-rose-300"
+                        >
+                          Usuń zapisane
+                        </button>
+                      )}
+                    </form>
+
+                    <form onSubmit={sendQuickTextToWindow} className="flex items-center gap-1.5">
+                      <input
+                        value={biedQuickText}
+                        onChange={(e) => setBiedQuickText(e.target.value)}
+                        placeholder="Wklej kod SMS / tekst..."
+                        className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        Wpisz
+                      </button>
+                    </form>
+                  </div>
+
+                  <div className="relative flex-1 bg-black">
                   {status.biedronka.browser.vnc_ready ? (
                     <iframe
                       title="Moja Biedronka — zdalne logowanie"
