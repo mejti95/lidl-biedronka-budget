@@ -180,6 +180,32 @@ CREATE TABLE IF NOT EXISTS connector_configs (
     config_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS etf_lots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purchase_date TEXT NOT NULL,
+    date_label TEXT NOT NULL,
+    portfolio TEXT NOT NULL DEFAULT 'IKE',
+    ticker TEXT NOT NULL,
+    yahoo_symbol TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    units REAL NOT NULL,
+    buy_price REAL NOT NULL,
+    notes TEXT DEFAULT '',
+    dedup_hash TEXT UNIQUE,
+    created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_etf_portfolio ON etf_lots(portfolio);
+CREATE INDEX IF NOT EXISTS idx_etf_ticker ON etf_lots(ticker);
+
+CREATE TABLE IF NOT EXISTS market_quotes (
+    symbol TEXT PRIMARY KEY,
+    price REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    source TEXT NOT NULL DEFAULT 'manual',
+    updated_at TEXT DEFAULT (datetime('now'))
+);
 """
 
 DEFAULT_CATEGORIES = [

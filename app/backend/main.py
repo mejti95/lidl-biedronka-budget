@@ -19,9 +19,11 @@ from pydantic import BaseModel
 
 from connectors import biedronka as biedronka_conn
 from connectors import lidl_plus as lidl_conn
+from connectors import market_data
 from database import APP_DIR, BUDGET_DATA_DIR, db_session, init_db
 from parsers.budget_csv import import_budget_csv
 from parsers.categorizer import recategorize_all
+from parsers.etf_csv import import_etf_csv, is_etf_csv, resolve_yahoo_symbol
 from parsers.pekao_pdf import import_pekao_pdf
 from parsers.receipts import (
     parse_biedronka_json,
@@ -61,7 +63,10 @@ def scan_budget_folder() -> dict:
 
         for csv_path in sorted(BUDGET_DATA_DIR.glob("*.csv")):
             try:
-                results["csvs"].append(import_budget_csv(conn, csv_path))
+                if is_etf_csv(csv_path):
+                    results["csvs"].append(import_etf_csv(conn, csv_path))
+                else:
+                    results["csvs"].append(import_budget_csv(conn, csv_path))
             except Exception as exc:
                 results["errors"].append(f"{csv_path.name}: {exc}")
 
@@ -145,6 +150,12 @@ async def run_auto_sync_once() -> dict:
         else:
             res["biedronka"] = {"skipped": "not_connected"}
 
+    with db_session() as conn:
+        try:
+            res["market_quotes"] = await market_data.refresh_all_market_quotes(conn)
+        except Exception as exc:
+            res["market_quotes"] = {"error": str(exc)}
+
     auto_sync_state["last_run"] = res["ran_at"]
     auto_sync_state["last_result"] = res
     logger.info("Auto-sync finished: %s", res)
@@ -196,8 +207,15 @@ async def on_startup() -> None:
     with db_session() as conn:
         tx_count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
         b_count = conn.execute("SELECT COUNT(*) FROM budget_entries").fetchone()[0]
-    if tx_count == 0 or b_count == 0:
+        etf_count = conn.execute("SELECT COUNT(*) FROM etf_lots").fetchone()[0]
+    if tx_count == 0 or b_count == 0 or etf_count == 0:
         scan_budget_folder()
+    with db_session() as conn:
+        if conn.execute("SELECT COUNT(*) FROM etf_lots").fetchone()[0] > 0:
+            try:
+                await market_data.refresh_all_market_quotes(conn)
+            except Exception:
+                pass
     if auto_sync_state["enabled"]:
         _auto_sync_task = asyncio.create_task(_auto_sync_loop())
         _keepalive_task = asyncio.create_task(_biedronka_keepalive_loop())
@@ -290,6 +308,17 @@ class ContributionCreate(BaseModel):
     notes: str = ""
 
 
+class EtfLotCreate(BaseModel):
+    purchase_date: str
+    date_label: Optional[str] = None
+    portfolio: str = "IKE"
+    ticker: str = "WEBN"
+    currency: str = "EUR"
+    units: float
+    buy_price: float
+    notes: str = ""
+
+
 class LidlPkceStart(BaseModel):
     country: str = "PL"
 
@@ -341,6 +370,137 @@ class ManualReceiptCreate(BaseModel):
 # ---------------------------------------------------------------------------
 # Dashboard & Analytics
 # ---------------------------------------------------------------------------
+
+
+def _compute_etf_portfolio(conn: Any) -> dict:
+    quotes = market_data.load_quotes_map(conn)
+    fx_eur = (quotes.get("EURPLN") or {}).get("price", 4.45)
+
+    rows = conn.execute(
+        "SELECT * FROM etf_lots ORDER BY purchase_date DESC, id DESC"
+    ).fetchall()
+
+    lots = []
+    by_portfolio: dict[str, dict] = {}
+    tot_cost_eur = 0.0
+    tot_val_eur = 0.0
+    tot_cost_pln = 0.0
+    tot_val_pln = 0.0
+    tot_units = 0.0
+
+    for r in rows:
+        cur = (r["currency"] or "EUR").upper()
+        fx = 1.0 if cur == "PLN" else (quotes.get(f"{cur}PLN") or {}).get("price", fx_eur)
+        q_entry = quotes.get(r["yahoo_symbol"])
+        cur_price = q_entry["price"] if q_entry else r["buy_price"]
+
+        units = float(r["units"])
+        buy_p = float(r["buy_price"])
+        cost_cur = round(units * buy_p, 2)
+        val_cur = round(units * cur_price, 2)
+        profit_cur = round(val_cur - cost_cur, 2)
+        profit_pct = round((profit_cur / cost_cur) * 100, 2) if cost_cur > 0 else 0.0
+        cost_pln = round(cost_cur * fx, 2)
+        val_pln = round(val_cur * fx, 2)
+        profit_pln = round(profit_cur * fx, 2)
+
+        lots.append(
+            {
+                "id": r["id"],
+                "purchase_date": r["purchase_date"],
+                "date_label": r["date_label"],
+                "portfolio": r["portfolio"],
+                "ticker": r["ticker"],
+                "yahoo_symbol": r["yahoo_symbol"],
+                "currency": cur,
+                "units": units,
+                "buy_price": buy_p,
+                "current_price": round(cur_price, 4),
+                "fx_rate": round(fx, 4),
+                "cost_cur": cost_cur,
+                "value_cur": val_cur,
+                "profit_cur": profit_cur,
+                "profit_pct": profit_pct,
+                "cost_pln": cost_pln,
+                "value_pln": val_pln,
+                "profit_pln": profit_pln,
+                "notes": r["notes"] or "",
+            }
+        )
+
+        pf = r["portfolio"]
+        if pf not in by_portfolio:
+            by_portfolio[pf] = {
+                "portfolio": pf,
+                "tickers": set(),
+                "lots_count": 0,
+                "units": 0.0,
+                "cost_cur": 0.0,
+                "value_cur": 0.0,
+                "cost_pln": 0.0,
+                "value_pln": 0.0,
+                "currency": cur,
+            }
+        p_agg = by_portfolio[pf]
+        p_agg["tickers"].add(r["ticker"])
+        p_agg["lots_count"] += 1
+        p_agg["units"] = round(p_agg["units"] + units, 4)
+        p_agg["cost_cur"] = round(p_agg["cost_cur"] + cost_cur, 2)
+        p_agg["value_cur"] = round(p_agg["value_cur"] + val_cur, 2)
+        p_agg["cost_pln"] = round(p_agg["cost_pln"] + cost_pln, 2)
+        p_agg["value_pln"] = round(p_agg["value_pln"] + val_pln, 2)
+
+        tot_units = round(tot_units + units, 4)
+        tot_cost_eur = round(tot_cost_eur + cost_cur, 2)
+        tot_val_eur = round(tot_val_eur + val_cur, 2)
+        tot_cost_pln = round(tot_cost_pln + cost_pln, 2)
+        tot_val_pln = round(tot_val_pln + val_pln, 2)
+
+    portfolios = []
+    for pf_key in sorted(by_portfolio.keys()):
+        p = by_portfolio[pf_key]
+        prof_cur = round(p["value_cur"] - p["cost_cur"], 2)
+        prof_pln = round(p["value_pln"] - p["cost_pln"], 2)
+        prof_pct = round((prof_cur / p["cost_cur"]) * 100, 2) if p["cost_cur"] > 0 else 0.0
+        avg_buy = round(p["cost_cur"] / p["units"], 4) if p["units"] > 0 else 0.0
+        portfolios.append(
+            {
+                "portfolio": p["portfolio"],
+                "tickers": sorted(p["tickers"]),
+                "lots_count": p["lots_count"],
+                "units": p["units"],
+                "avg_buy_price": avg_buy,
+                "currency": p["currency"],
+                "cost_cur": p["cost_cur"],
+                "value_cur": p["value_cur"],
+                "profit_cur": prof_cur,
+                "profit_pct": prof_pct,
+                "cost_pln": p["cost_pln"],
+                "value_pln": p["value_pln"],
+                "profit_pln": prof_pln,
+            }
+        )
+
+    tot_prof_eur = round(tot_val_eur - tot_cost_eur, 2)
+    tot_prof_pln = round(tot_val_pln - tot_cost_pln, 2)
+    tot_prof_pct = round((tot_prof_eur / tot_cost_eur) * 100, 2) if tot_cost_eur > 0 else 0.0
+
+    return {
+        "lots": lots,
+        "portfolios": portfolios,
+        "quotes": quotes,
+        "summary": {
+            "total_units": tot_units,
+            "total_cost_eur": tot_cost_eur,
+            "total_value_eur": tot_val_eur,
+            "total_profit_eur": tot_prof_eur,
+            "total_cost_pln": tot_cost_pln,
+            "total_value_pln": tot_val_pln,
+            "total_profit_pln": tot_prof_pln,
+            "total_profit_pct": tot_prof_pct,
+            "fx_eur_pln": fx_eur,
+        },
+    }
 
 
 @app.get("/api/dashboard")
@@ -515,10 +675,13 @@ def get_dashboard(
             "SELECT COUNT(*) FROM receipts WHERE matched_transaction_id IS NOT NULL"
         ).fetchone()[0]
 
-        # Investments summary
+        # Investments summary (manual investments + IKE/IKZE ETF portfolio in PLN)
         inv_row = conn.execute(
             "SELECT COALESCE(SUM(invested_amount), 0) AS inv, COALESCE(SUM(current_value), 0) AS val FROM investments"
         ).fetchone()
+        etf_data = _compute_etf_portfolio(conn)
+        total_inv_invested = round(inv_row["inv"] + etf_data["summary"]["total_cost_pln"], 2)
+        total_inv_value = round(inv_row["val"] + etf_data["summary"]["total_value_pln"], 2)
 
         # Smart alerts
         alerts = []
@@ -560,8 +723,8 @@ def get_dashboard(
                 "biedronka_count": biedronka_count,
                 "receipts_count": receipts_total_count,
                 "receipts_matched": receipts_matched_count,
-                "investments_invested": round(inv_row["inv"], 2),
-                "investments_value": round(inv_row["val"], 2),
+                "investments_invested": total_inv_invested,
+                "investments_value": total_inv_value,
             },
             "categories_breakdown": categories_breakdown,
             "top_merchants": top_merchants,
@@ -1669,8 +1832,15 @@ def list_investments() -> dict:
             by_type[d["asset_type"]] = round(by_type[d["asset_type"]] + d["current_value"], 2)
             items.append(d)
 
+        etf_data = _compute_etf_portfolio(conn)
+        for p in etf_data["portfolios"]:
+            total_invested += p["cost_pln"]
+            total_value += p["value_pln"]
+            by_type[f"ETF ({p['portfolio']})"] = round(by_type[f"ETF ({p['portfolio']})"] + p["value_pln"], 2)
+
         return {
             "items": items,
+            "etf": etf_data,
             "summary": {
                 "total_invested": round(total_invested, 2),
                 "total_value": round(total_value, 2),
@@ -1683,6 +1853,52 @@ def list_investments() -> dict:
                 "allocation": [{"asset_type": k, "value": v} for k, v in sorted(by_type.items(), key=lambda x: x[1], reverse=True)],
             },
         }
+
+
+@app.get("/api/investments/etf")
+def get_etf_portfolio() -> dict:
+    with db_session() as conn:
+        return _compute_etf_portfolio(conn)
+
+
+@app.post("/api/investments/etf/lots")
+def add_etf_lot(body: EtfLotCreate) -> dict:
+    ys = resolve_yahoo_symbol(body.ticker)
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO etf_lots (
+                purchase_date, date_label, portfolio, ticker, yahoo_symbol,
+                currency, units, buy_price, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                body.purchase_date,
+                body.date_label or body.purchase_date,
+                body.portfolio.strip().upper(),
+                body.ticker.strip().upper(),
+                ys,
+                body.currency.strip().upper(),
+                body.units,
+                body.buy_price,
+                body.notes,
+            ),
+        )
+        return {"id": cur.lastrowid, "status": "created"}
+
+
+@app.delete("/api/investments/etf/lots/{lot_id}")
+def delete_etf_lot(lot_id: int) -> dict:
+    with db_session() as conn:
+        conn.execute("DELETE FROM etf_lots WHERE id = ?", (lot_id,))
+        return {"deleted": True}
+
+
+@app.post("/api/investments/etf/refresh-quotes")
+async def refresh_etf_quotes() -> dict:
+    with db_session() as conn:
+        res = await market_data.refresh_all_market_quotes(conn)
+        return {"refresh": res, "etf": _compute_etf_portfolio(conn)}
 
 
 @app.post("/api/investments")
@@ -1784,7 +2000,12 @@ async def upload_files(
                         tf.write(content)
                         tmp_path = Path(tf.name)
                     try:
-                        res = import_budget_csv(conn, tmp_path)
+                        dest = BUDGET_DATA_DIR / fname
+                        dest.write_bytes(content)
+                        if is_etf_csv(tmp_path):
+                            res = import_etf_csv(conn, tmp_path)
+                        else:
+                            res = import_budget_csv(conn, tmp_path)
                         res["filename"] = fname
                         summary["csvs"].append(res)
                     finally:
