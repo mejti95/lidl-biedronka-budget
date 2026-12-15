@@ -5,8 +5,10 @@ services:
       dockerfile: Dockerfile
     container_name: budget-app
     restart: unless-stopped
+    shm_size: "512m"
     ports:
       - "${BUDGET_PORT:-8000}:8000"
+      - "${BUDGET_VNC_PORT:-6080}:6080"
     environment:
       - TZ=Europe/Warsaw
       - BUDGET_DB_PATH=/data/budget.db
@@ -14,6 +16,8 @@ services:
       - AUTO_SYNC_ENABLED=true
       - AUTO_SYNC_HOUR=7
       - BIEDRONKA_KEEPALIVE_MINUTES=25
+      - REMOTE_VNC_ENABLED=true
+      - REMOTE_VNC_PORT=6080
     volumes:
       - ./data:/data
     # Jeśli później dodasz Reverse Proxy (np. Caddy lub Nginx Proxy Manager) dla wielu aplikacji na Pi:

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -11,7 +13,7 @@ from typing import Any, Optional
 
 import httpx
 
-from database import APP_DIR, BUDGET_DATA_DIR, db_session
+from database import APP_DIR, BUDGET_DATA_DIR, DB_PATH, db_session
 from parsers.receipts import (
     parse_biedronka_json,
     parse_polish_receipt_pdf,
@@ -24,8 +26,11 @@ BIEDRONKA_PORTAL_URL = "https://moja.biedronka.pl"
 BIEDRONKA_LOGIN_URL = "https://moja.biedronka.pl/oauth/login"
 BIEDRONKA_AUTH_REALM = "https://konto.biedronka.pl/realms/loyalty/protocol/openid-connect/auth"
 BIEDRONKA_API_BASE = "https://api.prod.biedronka.cloud"
-BIEDRONKA_PROFILE_DIR = APP_DIR / ".biedronka_profile"
+BIEDRONKA_PROFILE_DIR = DB_PATH.parent / ".biedronka_profile"
 CHROMIUM_BIN = "/usr/bin/chromium"
+REMOTE_VNC_ENABLED = os.environ.get("REMOTE_VNC_ENABLED", "false").lower() in ("1", "true", "yes")
+REMOTE_VNC_PORT = int(os.environ.get("REMOTE_VNC_PORT", "6080"))
+REMOTE_VNC_DISPLAY = ":99"
 
 DEFAULT_RECEIPTS_PATHS = [
     "/api/v1/receipts",
@@ -43,18 +48,23 @@ class _BrowserSessionState:
         self.receipts_captured: int = 0
         self.matched_to_card: int = 0
         self.last_url: str = ""
+        self.vnc_ready: bool = False
         self.task: Optional[asyncio.Task] = None
         self.stop_event: Optional[asyncio.Event] = None
         self.scan_event: Optional[asyncio.Event] = None
 
     def to_dict(self) -> dict:
+        active = self.task is not None and not self.task.done()
         return {
             "state": self.state,
             "message": self.message,
             "receipts_captured": self.receipts_captured,
             "matched_to_card": self.matched_to_card,
             "last_url": self.last_url,
-            "active": self.task is not None and not self.task.done(),
+            "active": active,
+            "remote_vnc": REMOTE_VNC_ENABLED,
+            "vnc_ready": self.vnc_ready and active,
+            "vnc_port": REMOTE_VNC_PORT,
         }
 
 
@@ -312,13 +322,81 @@ async def _scan_open_biedronka_page(page: Any, context: Any) -> int:
     return imported_now
 
 
+def _start_vnc_stack() -> list[subprocess.Popen]:
+    """Start on-demand Xvfb + x11vnc + websockify/noVNC for remote browser login inside Docker."""
+    procs: list[subprocess.Popen] = []
+    # Clean stale X lock if container restarted mid-session
+    for stale in ("/tmp/.X99-lock", "/tmp/.X11-unix/X99"):
+        try:
+            Path(stale).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    xvfb = subprocess.Popen(
+        ["Xvfb", REMOTE_VNC_DISPLAY, "-screen", "0", "1180x820x24", "-ac", "-nolisten", "tcp"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    procs.append(xvfb)
+    time.sleep(0.6)
+
+    x11vnc = subprocess.Popen(
+        [
+            "x11vnc",
+            "-display", REMOTE_VNC_DISPLAY,
+            "-nopw",
+            "-forever",
+            "-shared",
+            "-rfbport", "5900",
+            "-listen", "127.0.0.1",
+            "-quiet",
+            "-noxdamage",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    procs.append(x11vnc)
+    time.sleep(0.4)
+
+    websockify = subprocess.Popen(
+        [
+            "websockify",
+            "--web", "/usr/share/novnc",
+            f"0.0.0.0:{REMOTE_VNC_PORT}",
+            "127.0.0.1:5900",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    procs.append(websockify)
+    time.sleep(0.4)
+    return procs
+
+
+def _stop_vnc_stack(procs: list[subprocess.Popen]) -> None:
+    for proc in reversed(procs):
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 async def _run_biedronka_browser() -> None:
     from playwright.async_api import async_playwright
 
     browser_state.state = "launching"
-    browser_state.message = "Uruchamiam widoczne okno Chromium na moja.biedronka.pl..."
+    browser_state.message = (
+        "Uruchamiam zdalne okno Chromium na Raspberry Pi..."
+        if REMOTE_VNC_ENABLED
+        else "Uruchamiam widoczne okno Chromium na moja.biedronka.pl..."
+    )
     browser_state.receipts_captured = 0
     browser_state.matched_to_card = 0
+    browser_state.vnc_ready = False
 
     stop_event = asyncio.Event()
     scan_event = asyncio.Event()
@@ -327,17 +405,41 @@ async def _run_biedronka_browser() -> None:
 
     BIEDRONKA_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     exec_path = CHROMIUM_BIN if Path(CHROMIUM_BIN).exists() else None
+    vnc_procs: list[subprocess.Popen] = []
 
     try:
-        async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(BIEDRONKA_PROFILE_DIR),
-                executable_path=exec_path,
-                headless=False,
-                accept_downloads=True,
-                no_viewport=True,
-                args=["--disable-blink-features=AutomationControlled"],
+        launch_env = dict(os.environ)
+        chromium_args = ["--disable-blink-features=AutomationControlled"]
+        context_kwargs: dict[str, Any] = {
+            "user_data_dir": str(BIEDRONKA_PROFILE_DIR),
+            "executable_path": exec_path,
+            "headless": False,
+            "accept_downloads": True,
+        }
+
+        if REMOTE_VNC_ENABLED:
+            vnc_procs = await asyncio.to_thread(_start_vnc_stack)
+            launch_env["DISPLAY"] = REMOTE_VNC_DISPLAY
+            chromium_args.extend(
+                [
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--window-position=0,0",
+                    "--window-size=1180,820",
+                    "--start-maximized",
+                ]
             )
+            context_kwargs["viewport"] = {"width": 1180, "height": 820}
+            context_kwargs["env"] = launch_env
+            browser_state.vnc_ready = True
+        else:
+            context_kwargs["no_viewport"] = True
+
+        context_kwargs["args"] = chromium_args
+
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(**context_kwargs)
             page = context.pages[0] if context.pages else await context.new_page()
 
             async def handle_download(download: Any) -> None:
@@ -374,9 +476,6 @@ async def _run_biedronka_browser() -> None:
                                 browser_state.receipts_captured += 1
                                 if res.get("matched_transaction_id"):
                                     browser_state.matched_to_card += 1
-                                browser_state.message = (
-                                    f"Przechwycono e-paragon PDF! Łącznie: {browser_state.receipts_captured}."
-                                )
                     elif "json" in ctype and any(
                         kw in url.lower() for kw in ("paragon", "receipt", "transaction", "history", "zakup", "ticket")
                     ):
@@ -395,9 +494,6 @@ async def _run_biedronka_browser() -> None:
                                         if res.get("matched_transaction_id"):
                                             browser_state.matched_to_card += 1
                                 rematch_all_receipts(conn)
-                            browser_state.message = (
-                                f"Przechwycono {len(recs)} paragonów JSON! Łącznie: {browser_state.receipts_captured}."
-                            )
                 except Exception:
                     pass
 
@@ -410,14 +506,19 @@ async def _run_biedronka_browser() -> None:
 
             browser_state.state = "waiting_login"
             browser_state.message = (
-                "Zaloguj się w otwartym oknie Chromium (przejdź weryfikację i kod SMS), "
-                "a następnie otwórz zakładkę Paragony / Historia zakupów — każdy pobrany lub otwarty e-paragon zostanie od razu zaimportowany!"
+                "Zaloguj się na swoje konto Moja Biedronka w poniższym oknie (przejdź weryfikację i kod SMS). "
+                "Gdy logowanie się uda, aplikacja sama pobierze sesję, zsynchronizuje paragony i zamknie okno!"
             )
 
             await page.goto(BIEDRONKA_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
 
+            started_at = time.time()
             logged_in_recorded = False
             while not stop_event.is_set():
+                # Auto-timeout after 10 minutes so Raspberry Pi never wastes RAM if forgotten open
+                if time.time() - started_at > 600:
+                    browser_state.message = "Upłynął limit czasu (10 min) — zamykam zdalne okno logowania."
+                    break
                 if not context.pages:
                     break
                 try:
@@ -425,7 +526,6 @@ async def _run_biedronka_browser() -> None:
                     cur_url = active_page.url
                     browser_state.last_url = cur_url
 
-                    # Detect transition from konto.biedronka.pl -> logged-in moja.biedronka.pl
                     is_portal = (
                         cur_url.startswith("https://moja.biedronka.pl")
                         and "/oauth/" not in cur_url
@@ -443,23 +543,28 @@ async def _run_biedronka_browser() -> None:
                             with db_session() as conn:
                                 cfg = _load_config(conn)
                                 cfg["cookie"] = cookie_header
+                                cfg["session_expired"] = False
+                                cfg["keepalive_error"] = None
+                                cfg["last_keepalive"] = time.strftime("%Y-%m-%d %H:%M:%S")
                                 cfg["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
                                 _save_config(conn, cfg)
                             browser_state.state = "syncing"
                             browser_state.message = (
-                                "Zalogowano do Moja Biedronka! Automatycznie pobieram Twoje e-paragony z portalu..."
+                                "Zalogowano do Moja Biedronka! Zapisano świeżą sesję i synchronizuję e-paragony..."
                             )
                             try:
                                 with db_session() as conn:
                                     sres = await sync_receipts(conn)
                                 browser_state.receipts_captured += sres.get("inserted", 0) + sres.get("updated", 0)
                                 browser_state.matched_to_card += sres.get("matched_to_card", 0)
-                                browser_state.state = "logged_in"
+                                browser_state.state = "done"
                                 browser_state.message = (
-                                    f"Zsynchronizowano Moja Biedronka! Pobrano {sres.get('eparagons_fetched', 0)} e-paragonów JSON "
-                                    f"(łącznie transakcji: {sres.get('receipts_seen', 0)}, sparowano z kartą: {sres.get('matched_to_card', 0)}). "
-                                    "Możesz zamknąć okno Chromium."
+                                    f"Sesja odświeżona i zsynchronizowana! E-paragonów pobranych: {sres.get('eparagons_fetched', 0)}, "
+                                    f"nowych: {sres.get('inserted', 0)}, sparowanych z kartą: {sres.get('matched_to_card', 0)}."
                                 )
+                                if REMOTE_VNC_ENABLED:
+                                    # Automatically close remote browser to free Pi RAM right away!
+                                    break
                             except Exception as exc:
                                 browser_state.state = "logged_in"
                                 browser_state.message = f"Zalogowano (błąd auto-sync: {exc}). Kliknij Synchronizuj Biedronkę."
@@ -474,6 +579,8 @@ async def _run_biedronka_browser() -> None:
                             cfg = _load_config(conn)
                             if cookie_header:
                                 cfg["cookie"] = cookie_header
+                                cfg["session_expired"] = False
+                                cfg["keepalive_error"] = None
                                 _save_config(conn, cfg)
                             sres = await sync_receipts(conn)
                         browser_state.receipts_captured += sres.get("inserted", 0) + sres.get("updated", 0)
@@ -493,17 +600,16 @@ async def _run_biedronka_browser() -> None:
             except Exception:
                 pass
 
-        browser_state.state = "done"
-        if browser_state.receipts_captured > 0:
-            browser_state.message = (
-                f"Zamknięto okno Biedronki. Zaimportowano {browser_state.receipts_captured} e-paragonów "
-                f"(sparowano z kartą: {browser_state.matched_to_card})."
-            )
-        else:
-            browser_state.message = "Zamknięto okno przeglądarki Moja Biedronka."
+        if browser_state.state not in ("done", "error"):
+            browser_state.state = "done"
+            browser_state.message = "Zamknięto zdalne okno logowania Moja Biedronka."
     except Exception as exc:
         browser_state.state = "error"
         browser_state.message = f"Błąd uruchamiania okna Chromium: {exc}"
+    finally:
+        browser_state.vnc_ready = False
+        if vnc_procs:
+            await asyncio.to_thread(_stop_vnc_stack, vnc_procs)
 
 
 async def launch_browser_login() -> dict:

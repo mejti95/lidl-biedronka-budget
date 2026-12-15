@@ -224,6 +224,9 @@ export interface ConnectorStatus {
       matched_to_card: number;
       last_url: string;
       active: boolean;
+      remote_vnc?: boolean;
+      vnc_ready?: boolean;
+      vnc_port?: number;
     };
   };
   auto_sync?: {

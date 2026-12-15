@@ -117,18 +117,26 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
     return () => window.removeEventListener('focus', onFocus);
   }, []);
 
-  // Poll Biedronka visible browser status while active
+  // Poll Biedronka browser status while active (and refresh once it completes!)
   useEffect(() => {
     if (!status?.biedronka.browser?.active) return;
     const iv = setInterval(() => {
       api.get<ConnectorStatus>('/connectors/status').then((st) => {
+        const wasActive = status.biedronka.browser?.active;
+        const nowActive = st.biedronka.browser?.active;
         setStatus(st);
-        if ((st.biedronka.browser?.receipts_captured ?? 0) > (status.biedronka.browser?.receipts_captured ?? 0)) {
+        if (
+          (wasActive && !nowActive) ||
+          (st.biedronka.browser?.receipts_captured ?? 0) > (status.biedronka.browser?.receipts_captured ?? 0)
+        ) {
+          if (wasActive && !nowActive && st.biedronka.browser?.message) {
+            onNotify(st.biedronka.browser.message);
+          }
           loadAll();
           onDataChanged();
         }
       });
-    }, 2000);
+    }, 1500);
     return () => clearInterval(iv);
   }, [status?.biedronka.browser?.active, status?.biedronka.browser?.receipts_captured]);
 
@@ -200,8 +208,12 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
     setErrorMsg(null);
     setBiedBusy(true);
     try {
-      await api.post('/connectors/biedronka/browser/start');
-      onNotify('Otwarto okno Chromium na moja.biedronka.pl — zaloguj się i otwórz e-paragony!');
+      const res = await api.post<{ remote_vnc?: boolean }>('/connectors/biedronka/browser/start');
+      onNotify(
+        res.remote_vnc
+          ? 'Uruchamiam zdalne okno logowania Moja Biedronka na Raspberry Pi...'
+          : 'Otwarto okno Chromium na moja.biedronka.pl — zaloguj się!'
+      );
       api.get<ConnectorStatus>('/connectors/status').then(setStatus);
     } catch (e: unknown) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -534,12 +546,12 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
 
                   <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2.5">
                     <div className="font-semibold text-emerald-300">
-                      Opcja 1: Lokalne okno logowania Chromium (bez tokenów!)
+                      Zdalne okno logowania Moja Biedronka (bez DevTools!)
                     </div>
                     <p className="text-slate-300">
-                      Kliknij poniżej, aby otworzyć widoczne okno Chromium na oficjalnej stronie{' '}
-                      <code>moja.biedronka.pl</code>. Przejdziesz logowanie (Turnstile + SMS) normalnie ręcznie, a aplikacja zapamięta sesję lokalnie i{' '}
-                      <strong>automatycznie przechwyci każdy otwarty lub pobrany e-paragon</strong> (PDF/JSON).
+                      Kliknij poniżej, aby otworzyć przeglądarkę na Raspberry Pi z oficjalną stroną{' '}
+                      <code>moja.biedronka.pl</code>. Sam przejdziesz Turnstile i kod SMS, a aplikacja{' '}
+                      <strong>automatycznie pobierze świeżą sesję, zsynchronizuje e-paragony i zamknie okno</strong> (zwalniając pamięć RAM).
                     </p>
 
                     {status?.biedronka.browser?.active ? (
@@ -593,17 +605,19 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
                             onClick={startBiedronkaBrowser}
                             disabled={biedBusy}
                             className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 ${
-                              status?.biedronka.connected
-                                ? 'border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
-                                : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                              status?.biedronka.session_expired || !status?.biedronka.connected
+                                ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                                : 'border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
                             }`}
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                             {biedBusy
                               ? 'Uruchamiam...'
-                              : status?.biedronka.connected
-                                ? 'Odśwież logowanie (Chromium)'
-                                : 'Otwórz okno logowania Moja Biedronka'}
+                              : status?.biedronka.session_expired
+                                ? 'Zaloguj ponownie (zdalne okno)'
+                                : status?.biedronka.connected
+                                  ? 'Otwórz zdalne okno logowania'
+                                  : 'Zaloguj do Moja Biedronka'}
                           </button>
                         </div>
                         {status?.biedronka.session_expired && (
@@ -690,6 +704,63 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
               </div>
             </div>
           </div>
+
+          {/* Remote noVNC Browser Login Modal (runs on Raspberry Pi, embedded right inside the app!) */}
+          {status?.biedronka.browser?.active && status.biedronka.browser.remote_vnc && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5">
+              <div className="flex h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-[#0d131f] shadow-2xl">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/90 px-4 py-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                      <span>Zdalne okno logowania: Moja Biedronka</span>
+                      <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                        {status.biedronka.browser.state}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-300">{status.biedronka.browser.message}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {status.biedronka.browser.vnc_ready && (
+                      <a
+                        href={`http://${window.location.hostname}:${status.biedronka.browser.vnc_port || 6080}/vnc.html?autoconnect=true&resize=scale&reconnect=true`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" /> Pełna karta
+                      </a>
+                    )}
+                    <button
+                      onClick={scanBiedronkaBrowser}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> Synchronizuj teraz
+                    </button>
+                    <button
+                      onClick={stopBiedronkaBrowser}
+                      className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+                    >
+                      Zamknij okno
+                    </button>
+                  </div>
+                </div>
+
+                <div className="relative flex-1 bg-black">
+                  {status.biedronka.browser.vnc_ready ? (
+                    <iframe
+                      title="Moja Biedronka — zdalne logowanie"
+                      src={`http://${window.location.hostname}:${status.biedronka.browser.vnc_port || 6080}/vnc.html?autoconnect=true&resize=scale&reconnect=true&show_dot=true`}
+                      className="h-full w-full border-0"
+                    />
+                  ) : (
+                    <div className="flex h-full items-center justify-center text-sm text-slate-300">
+                      Uruchamiam zdalną przeglądarkę Chromium na Raspberry Pi (ok. 3 sekundy)...
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Drag & drop E-Paragony */}
           <div className="rounded-xl border-2 border-dashed border-slate-700 bg-[#111827]/70 p-6 text-center">
