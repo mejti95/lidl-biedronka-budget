@@ -1,0 +1,28 @@
+# Prywatne dane finansowe — NIGDY nie commitować!
+*.pdf
+*.PDF
+*.csv
+*.CSV
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.json.bak
+paragony/
+data/
+app/.biedronka_profile/
+
+# Środowiska i artefakty builda
+app/backend/.venv/
+app/backend/__pycache__/
+**/__pycache__/
+*.pyc
+app/frontend/node_modules/
+app/frontend/dist/
+
+# Systemowe / edytory
+.env
+.env.*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+services:
+  budget:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: budget-app
+    restart: unless-stopped
+    ports:
+      - "${BUDGET_PORT:-8000}:8000"
+    environment:
+      - TZ=Europe/Warsaw
+      - BUDGET_DB_PATH=/data/budget.db
+      - BUDGET_DATA_DIR=/data/files
+      - AUTO_SYNC_ENABLED=true
+      - AUTO_SYNC_HOUR=7
+    volumes:
+      - ./data:/data
+    # Jeśli później dodasz Reverse Proxy (np. Caddy lub Nginx Proxy Manager) dla wielu aplikacji na Pi:
+    # networks:
+    #   - proxy
+
+# networks:
+#   proxy:
+#     external: true

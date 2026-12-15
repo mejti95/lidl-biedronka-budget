@@ -1,0 +1,613 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+
+from database import APP_DIR, BUDGET_DATA_DIR, db_session
+from parsers.receipts import (
+    parse_biedronka_json,
+    parse_polish_receipt_pdf,
+    rematch_all_receipts,
+    save_receipt,
+)
+
+# Direct official Biedronka endpoints — NO third-party servers involved.
+BIEDRONKA_PORTAL_URL = "https://moja.biedronka.pl"
+BIEDRONKA_LOGIN_URL = "https://moja.biedronka.pl/oauth/login"
+BIEDRONKA_AUTH_REALM = "https://konto.biedronka.pl/realms/loyalty/protocol/openid-connect/auth"
+BIEDRONKA_API_BASE = "https://api.prod.biedronka.cloud"
+BIEDRONKA_PROFILE_DIR = APP_DIR / ".biedronka_profile"
+CHROMIUM_BIN = "/usr/bin/chromium"
+
+DEFAULT_RECEIPTS_PATHS = [
+    "/api/v1/receipts",
+    "/api/v2/receipts",
+    "/loyalty/api/v1/receipts",
+    "/ereceipt/api/v1/receipts",
+]
+
+
+# In-memory state for the local visible Chromium login helper
+class _BrowserSessionState:
+    def __init__(self) -> None:
+        self.state: str = "idle"  # idle | launching | waiting_login | logged_in | syncing | done | error
+        self.message: str = ""
+        self.receipts_captured: int = 0
+        self.matched_to_card: int = 0
+        self.last_url: str = ""
+        self.task: Optional[asyncio.Task] = None
+        self.stop_event: Optional[asyncio.Event] = None
+        self.scan_event: Optional[asyncio.Event] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "state": self.state,
+            "message": self.message,
+            "receipts_captured": self.receipts_captured,
+            "matched_to_card": self.matched_to_card,
+            "last_url": self.last_url,
+            "active": self.task is not None and not self.task.done(),
+        }
+
+
+browser_state = _BrowserSessionState()
+
+
+def _load_config(conn: sqlite3.Connection) -> dict:
+    row = conn.execute(
+        "SELECT config_json FROM connector_configs WHERE provider = 'biedronka'"
+    ).fetchone()
+    if not row:
+        return {}
+    try:
+        return json.loads(row["config_json"])
+    except json.JSONDecodeError:
+        return {}
+
+
+def _save_config(conn: sqlite3.Connection, cfg: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO connector_configs (provider, config_json, updated_at)
+        VALUES ('biedronka', ?, datetime('now'))
+        ON CONFLICT(provider) DO UPDATE SET
+            config_json = excluded.config_json,
+            updated_at = datetime('now')
+        """,
+        (json.dumps(cfg, ensure_ascii=False),),
+    )
+
+
+def get_status(conn: sqlite3.Connection) -> dict:
+    cfg = _load_config(conn)
+    return {
+        "provider": "biedronka",
+        "connected": bool(cfg.get("bearer_token") or cfg.get("cookie") or BIEDRONKA_PROFILE_DIR.exists()),
+        "has_browser_profile": BIEDRONKA_PROFILE_DIR.exists(),
+        "custom_endpoint": cfg.get("receipts_url") or "",
+        "last_sync": cfg.get("last_sync"),
+        "endpoints": [BIEDRONKA_PORTAL_URL, BIEDRONKA_AUTH_REALM, BIEDRONKA_API_BASE],
+        "browser": browser_state.to_dict(),
+    }
+
+
+def disconnect(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM connector_configs WHERE provider = 'biedronka'")
+
+
+def save_session_config(
+    conn: sqlite3.Connection,
+    bearer_token: Optional[str] = None,
+    cookie: Optional[str] = None,
+    receipts_url: Optional[str] = None,
+) -> dict:
+    cfg = _load_config(conn)
+    if bearer_token is not None:
+        tok = bearer_token.strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        cfg["bearer_token"] = tok
+    if cookie is not None:
+        cfg["cookie"] = cookie.strip()
+    if receipts_url is not None:
+        cfg["receipts_url"] = receipts_url.strip()
+    _save_config(conn, cfg)
+    return get_status(conn)
+
+
+def _ingest_receipt_bytes(filename: str, content: bytes, raw_source: str = "biedronka_browser") -> Optional[dict]:
+    """Parse downloaded PDF or JSON e-paragon bytes and save to SQLite + paragony/ folder."""
+    paragony_dir = BUDGET_DATA_DIR / "paragony"
+    paragony_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^\w.\-]+", "_", filename)
+    if safe_name:
+        dest = paragony_dir / safe_name
+        if not dest.exists():
+            dest.write_bytes(content)
+
+    low_name = filename.lower()
+    saved = None
+    with db_session() as conn:
+        if low_name.endswith(".pdf") or content[:4] == b"%PDF":
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                tf.write(content)
+                tmp_path = Path(tf.name)
+            try:
+                parsed = parse_polish_receipt_pdf(tmp_path, store_hint="biedronka")
+                if parsed["total_amount"] > 0 or parsed["items"]:
+                    saved = save_receipt(conn, parsed, raw_source=raw_source)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        elif low_name.endswith(".json") or content.lstrip()[:1] in (b"{", b"["):
+            data = json.loads(content.decode("utf-8", errors="replace"))
+            records = data if isinstance(data, list) else [data]
+            for rec in records:
+                if isinstance(rec, dict):
+                    parsed = parse_biedronka_json(rec)
+                    if parsed["total_amount"] > 0 or parsed["items"]:
+                        saved = save_receipt(conn, parsed, raw_source=raw_source, raw_payload=rec)
+        if saved:
+            rematch_all_receipts(conn)
+    return saved
+
+
+def _looks_like_receipt_payload(obj: Any) -> list[dict]:
+    """Detect if an intercepted JSON API response from moja.biedronka.pl contains e-receipts."""
+    candidates: list[dict] = []
+    if isinstance(obj, dict):
+        # Single receipt?
+        keys_low = {str(k).lower() for k in obj.keys()}
+        if ({"items", "totalamount"} <= keys_low) or ({"products", "total"} <= keys_low) or (
+            {"header", "body"} <= keys_low and ("paragon" in json.dumps(obj).lower() or "biedronka" in json.dumps(obj).lower())
+        ):
+            return [obj]
+        # List inside wrapper?
+        for k in ("receipts", "items", "transactions", "documents", "content", "data", "paragony"):
+            v = obj.get(k)
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                sample_keys = {str(sk).lower() for sk in v[0].keys()}
+                if sample_keys & {"totalamount", "receiptid", "transactiondate", "paragonid", "products", "items"}:
+                    candidates.extend([x for x in v if isinstance(x, dict)])
+    elif isinstance(obj, list) and obj and isinstance(obj[0], dict):
+        sample_keys = {str(sk).lower() for sk in obj[0].keys()}
+        if sample_keys & {"totalamount", "receiptid", "transactiondate", "paragonid", "products", "items"}:
+            candidates.extend([x for x in obj if isinstance(x, dict)])
+    return candidates
+
+
+async def _scan_open_biedronka_page(page: Any, context: Any) -> int:
+    """Inspect links/buttons on the currently open logged-in moja.biedronka.pl page and download e-paragon files."""
+    imported_now = 0
+    try:
+        hrefs: list[str] = await page.evaluate(
+            """() => Array.from(document.querySelectorAll('a[href]'))
+                .map(a => a.href)
+                .filter(h => /paragon|receipt|pdf|json|pobierz|download|dokument/i.test(h))"""
+        )
+    except Exception:
+        hrefs = []
+
+    seen: set[str] = set()
+    for href in hrefs[:40]:
+        if href in seen or href.startswith("javascript:") or href.startswith("#"):
+            continue
+        seen.add(href)
+        try:
+            resp = await context.request.get(href, timeout=15000)
+            if resp.status != 200:
+                continue
+            ctype = (resp.headers.get("content-type") or "").lower()
+            body = await resp.body()
+            if "pdf" in ctype or body[:4] == b"%PDF":
+                fname = f"biedronka_{abs(hash(href)) % 10**9}.pdf"
+                res = _ingest_receipt_bytes(fname, body)
+                if res:
+                    imported_now += 1
+                    browser_state.receipts_captured += 1
+                    if res.get("matched_transaction_id"):
+                        browser_state.matched_to_card += 1
+            elif "json" in ctype:
+                try:
+                    data = json.loads(body.decode("utf-8", errors="replace"))
+                    recs = _looks_like_receipt_payload(data)
+                    for rec in recs:
+                        with db_session() as conn:
+                            parsed = parse_biedronka_json(rec)
+                            res = save_receipt(conn, parsed, raw_source="biedronka_browser", raw_payload=rec)
+                            imported_now += 1
+                            browser_state.receipts_captured += 1
+                            if res.get("matched_transaction_id"):
+                                browser_state.matched_to_card += 1
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    return imported_now
+
+
+async def _run_biedronka_browser() -> None:
+    from playwright.async_api import async_playwright
+
+    browser_state.state = "launching"
+    browser_state.message = "Uruchamiam widoczne okno Chromium na moja.biedronka.pl..."
+    browser_state.receipts_captured = 0
+    browser_state.matched_to_card = 0
+
+    stop_event = asyncio.Event()
+    scan_event = asyncio.Event()
+    browser_state.stop_event = stop_event
+    browser_state.scan_event = scan_event
+
+    BIEDRONKA_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    exec_path = CHROMIUM_BIN if Path(CHROMIUM_BIN).exists() else None
+
+    try:
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=str(BIEDRONKA_PROFILE_DIR),
+                executable_path=exec_path,
+                headless=False,
+                accept_downloads=True,
+                no_viewport=True,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            page = context.pages[0] if context.pages else await context.new_page()
+
+            async def handle_download(download: Any) -> None:
+                try:
+                    suggested = download.suggested_filename or f"biedronka_{int(time.time())}.pdf"
+                    tmp_file = Path(tempfile.gettempdir()) / f"bied_{int(time.time())}_{suggested}"
+                    await download.save_as(str(tmp_file))
+                    data = tmp_file.read_bytes()
+                    tmp_file.unlink(missing_ok=True)
+                    res = _ingest_receipt_bytes(suggested, data)
+                    if res:
+                        browser_state.receipts_captured += 1
+                        if res.get("matched_transaction_id"):
+                            browser_state.matched_to_card += 1
+                        browser_state.message = (
+                            f"Zaimportowano e-paragon ({suggested})! "
+                            f"Łącznie przechwycono: {browser_state.receipts_captured} (sparowano: {browser_state.matched_to_card})."
+                        )
+                except Exception as exc:
+                    browser_state.message = f"Błąd odczytu pobranego pliku: {exc}"
+
+            async def handle_response(response: Any) -> None:
+                try:
+                    url = response.url
+                    if "biedronka" not in url.lower() or response.status != 200:
+                        return
+                    ctype = (response.headers.get("content-type") or "").lower()
+                    if "pdf" in ctype:
+                        body = await response.body()
+                        if body[:4] == b"%PDF":
+                            fname = f"biedronka_xhr_{abs(hash(url)) % 10**9}.pdf"
+                            res = _ingest_receipt_bytes(fname, body)
+                            if res:
+                                browser_state.receipts_captured += 1
+                                if res.get("matched_transaction_id"):
+                                    browser_state.matched_to_card += 1
+                                browser_state.message = (
+                                    f"Przechwycono e-paragon PDF! Łącznie: {browser_state.receipts_captured}."
+                                )
+                    elif "json" in ctype and any(
+                        kw in url.lower() for kw in ("paragon", "receipt", "transaction", "history", "zakup", "ticket")
+                    ):
+                        body = await response.body()
+                        data = json.loads(body.decode("utf-8", errors="replace"))
+                        recs = _looks_like_receipt_payload(data)
+                        if recs:
+                            with db_session() as conn:
+                                for rec in recs:
+                                    parsed = parse_biedronka_json(rec)
+                                    if parsed["total_amount"] > 0 or parsed["items"]:
+                                        res = save_receipt(
+                                            conn, parsed, raw_source="biedronka_browser", raw_payload=rec
+                                        )
+                                        browser_state.receipts_captured += 1
+                                        if res.get("matched_transaction_id"):
+                                            browser_state.matched_to_card += 1
+                                rematch_all_receipts(conn)
+                            browser_state.message = (
+                                f"Przechwycono {len(recs)} paragonów JSON! Łącznie: {browser_state.receipts_captured}."
+                            )
+                except Exception:
+                    pass
+
+            context.on("page", lambda new_p: (
+                new_p.on("download", lambda d: asyncio.create_task(handle_download(d))),
+                new_p.on("response", lambda r: asyncio.create_task(handle_response(r))),
+            ))
+            page.on("download", lambda d: asyncio.create_task(handle_download(d)))
+            page.on("response", lambda r: asyncio.create_task(handle_response(r)))
+
+            browser_state.state = "waiting_login"
+            browser_state.message = (
+                "Zaloguj się w otwartym oknie Chromium (przejdź weryfikację i kod SMS), "
+                "a następnie otwórz zakładkę Paragony / Historia zakupów — każdy pobrany lub otwarty e-paragon zostanie od razu zaimportowany!"
+            )
+
+            await page.goto(BIEDRONKA_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
+
+            logged_in_recorded = False
+            while not stop_event.is_set():
+                if not context.pages:
+                    break
+                try:
+                    active_page = context.pages[-1]
+                    cur_url = active_page.url
+                    browser_state.last_url = cur_url
+
+                    # Detect transition from konto.biedronka.pl -> logged-in moja.biedronka.pl
+                    is_portal = (
+                        cur_url.startswith("https://moja.biedronka.pl")
+                        and "/oauth/" not in cur_url
+                        and "konto.biedronka.pl" not in cur_url
+                    )
+                    if is_portal and not logged_in_recorded:
+                        cookies = await context.cookies(["https://moja.biedronka.pl"])
+                        cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+                        has_session = any(
+                            c["name"].lower() in ("phpsessid", "rememberme", "session") or "auth" in c["name"].lower()
+                            for c in cookies
+                        )
+                        if has_session and cur_url.rstrip("/") != "https://moja.biedronka.pl":
+                            logged_in_recorded = True
+                            with db_session() as conn:
+                                cfg = _load_config(conn)
+                                cfg["cookie"] = cookie_header
+                                cfg["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                                _save_config(conn, cfg)
+                            browser_state.state = "syncing"
+                            browser_state.message = (
+                                "Zalogowano do Moja Biedronka! Automatycznie pobieram Twoje e-paragony z portalu..."
+                            )
+                            try:
+                                with db_session() as conn:
+                                    sres = await sync_receipts(conn)
+                                browser_state.receipts_captured += sres.get("inserted", 0) + sres.get("updated", 0)
+                                browser_state.matched_to_card += sres.get("matched_to_card", 0)
+                                browser_state.state = "logged_in"
+                                browser_state.message = (
+                                    f"Zsynchronizowano Moja Biedronka! Pobrano {sres.get('eparagons_fetched', 0)} e-paragonów JSON "
+                                    f"(łącznie transakcji: {sres.get('receipts_seen', 0)}, sparowano z kartą: {sres.get('matched_to_card', 0)}). "
+                                    "Możesz zamknąć okno Chromium."
+                                )
+                            except Exception as exc:
+                                browser_state.state = "logged_in"
+                                browser_state.message = f"Zalogowano (błąd auto-sync: {exc}). Kliknij Synchronizuj Biedronkę."
+
+                    if scan_event.is_set():
+                        scan_event.clear()
+                        browser_state.state = "syncing"
+                        browser_state.message = "Synchronizuję e-paragony z Twojej zalogowanej sesji Moja Biedronka..."
+                        cookies = await context.cookies(["https://moja.biedronka.pl"])
+                        cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+                        with db_session() as conn:
+                            cfg = _load_config(conn)
+                            if cookie_header:
+                                cfg["cookie"] = cookie_header
+                                _save_config(conn, cfg)
+                            sres = await sync_receipts(conn)
+                        browser_state.receipts_captured += sres.get("inserted", 0) + sres.get("updated", 0)
+                        browser_state.matched_to_card += sres.get("matched_to_card", 0)
+                        browser_state.state = "logged_in"
+                        browser_state.message = (
+                            f"Gotowe! Pobrano {sres.get('eparagons_fetched', 0)} e-paragonów JSON "
+                            f"(nowych: {sres.get('inserted', 0)}, sparowano z kartą: {sres.get('matched_to_card', 0)})."
+                        )
+                except Exception:
+                    break
+
+                await asyncio.sleep(0.8)
+
+            try:
+                await context.close()
+            except Exception:
+                pass
+
+        browser_state.state = "done"
+        if browser_state.receipts_captured > 0:
+            browser_state.message = (
+                f"Zamknięto okno Biedronki. Zaimportowano {browser_state.receipts_captured} e-paragonów "
+                f"(sparowano z kartą: {browser_state.matched_to_card})."
+            )
+        else:
+            browser_state.message = "Zamknięto okno przeglądarki Moja Biedronka."
+    except Exception as exc:
+        browser_state.state = "error"
+        browser_state.message = f"Błąd uruchamiania okna Chromium: {exc}"
+
+
+async def launch_browser_login() -> dict:
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        raise ValueError(
+            "Okno Chromium działa tylko na komputerze z ekranem. Na serwerze / Raspberry Pi zaloguj się na moja.biedronka.pl na swoim komputerze i wklej ciasteczko (Cookie) w sekcji „Odśwież sesję na Raspberry Pi”."
+        )
+    if browser_state.task is not None and not browser_state.task.done():
+        return browser_state.to_dict()
+    browser_state.task = asyncio.create_task(_run_biedronka_browser())
+    await asyncio.sleep(0.3)
+    return browser_state.to_dict()
+
+
+async def trigger_browser_scan() -> dict:
+    if browser_state.task is None or browser_state.task.done():
+        raise ValueError("Okno przeglądarki Moja Biedronka nie jest uruchomione.")
+    if browser_state.scan_event:
+        browser_state.scan_event.set()
+    return browser_state.to_dict()
+
+
+async def close_browser_login() -> dict:
+    if browser_state.stop_event:
+        browser_state.stop_event.set()
+    await asyncio.sleep(0.3)
+    return browser_state.to_dict()
+
+
+async def sync_receipts(
+    conn: sqlite3.Connection,
+    begin_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    max_pages: int = 6,
+) -> dict:
+    """
+    Directly fetch Biedronka receipts & full JPK e-paragon JSON files from moja.biedronka.pl
+    using the locally saved browser session cookie.
+    """
+    from datetime import datetime, timedelta
+
+    cfg = _load_config(conn)
+    cookie = cfg.get("cookie")
+    if not cookie:
+        raise ValueError(
+            "Brak aktywnej sesji Moja Biedronka. Kliknij „Otwórz okno logowania Moja Biedronka” i zaloguj się na swoje konto."
+        )
+
+    now = datetime.now()
+    end_d = end_date or now.strftime("%Y-%m-%d")
+    begin_d = begin_date or (now - timedelta(days=190)).strftime("%Y-%m-%d")
+
+    headers = {
+        "Cookie": cookie,
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "Referer": "https://moja.biedronka.pl/panel/paragons",
+        "Origin": "https://moja.biedronka.pl",
+    }
+
+    existing_with_items = {
+        r["external_id"]
+        for r in conn.execute(
+            """
+            SELECT DISTINCT r.external_id
+            FROM receipts r
+            JOIN receipt_items ri ON ri.receipt_id = r.id
+            WHERE r.store = 'biedronka' AND r.external_id IS NOT NULL
+            """
+        ).fetchall()
+    }
+
+    all_recs: list[dict] = []
+    seen_ids: set[str] = set()
+
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+        for page_num in range(1, max_pages + 1):
+            r = await client.post(
+                f"{BIEDRONKA_PORTAL_URL}/panel/ajax/paragons",
+                data={
+                    "page": str(page_num),
+                    "begin_data": begin_d,
+                    "end_data": end_d,
+                    "order": "desc",
+                    "short": "0",
+                },
+                headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if r.status_code != 200:
+                raise ValueError(
+                    f"Sesja Moja Biedronka wygasła lub zwróciła HTTP {r.status_code}. Otwórz okno logowania Moja Biedronka ponownie."
+                )
+            try:
+                payload = r.json()
+            except Exception:
+                raise ValueError(
+                    "Sesja Moja Biedronka wygasła (przekierowanie na stronę logowania). Kliknij „Otwórz okno logowania Moja Biedronka”."
+                )
+            recs = payload.get("Receipts") if isinstance(payload, dict) else None
+            if not recs:
+                break
+            new_on_page = 0
+            for rec in recs:
+                rid = str(rec.get("Id") or "")
+                if rid and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    all_recs.append(rec)
+                    new_on_page += 1
+            if new_on_page == 0 or len(recs) < 50:
+                break
+
+        inserted = 0
+        updated = 0
+        skipped = 0
+        matched = 0
+        eparagons_fetched = 0
+        errors: list[str] = []
+
+        for rec in all_recs:
+            rid = str(rec.get("Id") or "")
+            ext_id = f"biedronka:{rid}"
+            if ext_id in existing_with_items:
+                skipped += 1
+                continue
+
+            if rec.get("IsElectronicPrintoutRequested"):
+                try:
+                    rj = await client.get(
+                        f"{BIEDRONKA_PORTAL_URL}/panel/download/json/{rid}",
+                        headers=headers,
+                    )
+                    if rj.status_code == 200:
+                        jdata = rj.json()
+                        parsed = parse_biedronka_json(jdata, meta=rec)
+                        res = save_receipt(conn, parsed, raw_source="biedronka_portal", raw_payload=jdata)
+                        eparagons_fetched += 1
+                        if res["status"] == "inserted":
+                            inserted += 1
+                        else:
+                            updated += 1
+                        if res["matched_transaction_id"]:
+                            matched += 1
+                        continue
+                    else:
+                        errors.append(f"{rid}: HTTP {rj.status_code}")
+                except Exception as exc:
+                    errors.append(f"{rid}: {exc}")
+
+            # Non-e-paragon (paper receipt): still save transaction summary & match to card
+            raw_dt = str(rec.get("DateTime") or "")
+            parsed_summary = {
+                "store": "biedronka",
+                "external_id": ext_id,
+                "store_name": f"Biedronka {rec.get('Store') or ''}".strip(),
+                "receipt_date": raw_dt[:10] if len(raw_dt) >= 10 else end_d,
+                "receipt_time": raw_dt[11:19] if len(raw_dt) >= 19 else None,
+                "total_amount": round(float(rec.get("TotalValue") or 0.0), 2),
+                "total_discount": round(abs(float(rec.get("Discount") or 0.0)), 2),
+                "payment_method": "Karta",
+                "items": [],
+            }
+            res = save_receipt(conn, parsed_summary, raw_source="biedronka_portal_summary", raw_payload=rec)
+            if res["status"] == "inserted":
+                inserted += 1
+            else:
+                updated += 1
+            if res["matched_transaction_id"]:
+                matched += 1
+
+        matched += rematch_all_receipts(conn)
+
+    cfg["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _save_config(conn, cfg)
+
+    return {
+        "provider": "biedronka",
+        "period": f"{begin_d}..{end_d}",
+        "receipts_seen": len(all_recs),
+        "eparagons_fetched": eparagons_fetched,
+        "inserted": inserted,
+        "updated": updated,
+        "skipped_existing": skipped,
+        "matched_to_card": matched,
+        "errors": errors[:10],
+    }
