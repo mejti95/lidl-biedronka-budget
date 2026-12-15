@@ -13,6 +13,7 @@ services:
       - BUDGET_DATA_DIR=/data/files
       - AUTO_SYNC_ENABLED=true
       - AUTO_SYNC_HOUR=7
+      - BIEDRONKA_KEEPALIVE_MINUTES=25
     volumes:
       - ./data:/data
     # Jeśli później dodasz Reverse Proxy (np. Caddy lub Nginx Proxy Manager) dla wielu aplikacji na Pi:

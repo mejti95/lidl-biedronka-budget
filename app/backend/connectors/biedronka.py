@@ -86,12 +86,36 @@ def _save_config(conn: sqlite3.Connection, cfg: dict) -> None:
     )
 
 
+def _merge_cookies(existing_cookie: str, response: httpx.Response) -> str:
+    """Merge any Set-Cookie updates from moja.biedronka.pl into the stored Cookie header."""
+    jar: dict[str, str] = {}
+    for part in existing_cookie.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip()
+            if k:
+                jar[k] = v.strip()
+    changed = False
+    for k, v in response.cookies.items():
+        if v and jar.get(k) != v:
+            jar[k] = v
+            changed = True
+    if not changed:
+        return existing_cookie
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
 def get_status(conn: sqlite3.Connection) -> dict:
     cfg = _load_config(conn)
+    has_cookie = bool(cfg.get("cookie") or cfg.get("bearer_token"))
     return {
         "provider": "biedronka",
-        "connected": bool(cfg.get("bearer_token") or cfg.get("cookie") or BIEDRONKA_PROFILE_DIR.exists()),
+        "connected": has_cookie or BIEDRONKA_PROFILE_DIR.exists(),
+        "has_cookie": has_cookie,
         "has_browser_profile": BIEDRONKA_PROFILE_DIR.exists(),
+        "session_expired": bool(cfg.get("session_expired", False)),
+        "last_keepalive": cfg.get("last_keepalive"),
+        "keepalive_error": cfg.get("keepalive_error"),
         "custom_endpoint": cfg.get("receipts_url") or "",
         "last_sync": cfg.get("last_sync"),
         "endpoints": [BIEDRONKA_PORTAL_URL, BIEDRONKA_AUTH_REALM, BIEDRONKA_API_BASE],
@@ -117,10 +141,65 @@ def save_session_config(
         cfg["bearer_token"] = tok
     if cookie is not None:
         cfg["cookie"] = cookie.strip()
+        cfg["session_expired"] = False
+        cfg["keepalive_error"] = None
     if receipts_url is not None:
         cfg["receipts_url"] = receipts_url.strip()
     _save_config(conn, cfg)
     return get_status(conn)
+
+
+async def keepalive_ping(conn: sqlite3.Connection) -> dict:
+    """
+    Lightweight keep-alive ping to moja.biedronka.pl/panel/paragons to keep PHPSESSID alive,
+    rotate any Set-Cookie headers, and detect if the session has expired.
+    """
+    cfg = _load_config(conn)
+    cookie = cfg.get("cookie")
+    if not cookie:
+        return {"skipped": "no_cookie", "session_expired": False}
+
+    headers = {
+        "Cookie": cookie,
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "Referer": "https://moja.biedronka.pl/panel/paragons",
+    }
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            r = await client.get(f"{BIEDRONKA_PORTAL_URL}/panel/paragons", headers=headers)
+            # Check redirect to login / konto.biedronka.pl
+            loc = (r.headers.get("location") or "").lower()
+            if r.status_code in (301, 302, 303, 307, 308) and ("login" in loc or "konto.biedronka" in loc or "oauth" in loc):
+                cfg["session_expired"] = True
+                cfg["last_keepalive"] = now_str
+                cfg["keepalive_error"] = "Sesja Moja Biedronka wygasła (przekierowanie na logowanie)."
+                _save_config(conn, cfg)
+                return {"alive": False, "session_expired": True, "checked_at": now_str}
+            if r.status_code in (401, 403):
+                cfg["session_expired"] = True
+                cfg["last_keepalive"] = now_str
+                cfg["keepalive_error"] = f"Sesja odrzucona (HTTP {r.status_code})."
+                _save_config(conn, cfg)
+                return {"alive": False, "session_expired": True, "checked_at": now_str}
+            if r.status_code == 200:
+                new_cookie = _merge_cookies(cookie, r)
+                cfg["cookie"] = new_cookie
+                cfg["session_expired"] = False
+                cfg["last_keepalive"] = now_str
+                cfg["keepalive_error"] = None
+                _save_config(conn, cfg)
+                return {"alive": True, "session_expired": False, "checked_at": now_str, "cookie_rotated": new_cookie != cookie}
+            # Unexpected status (e.g. temporary 5xx) — do not mark expired yet, just record
+            cfg["last_keepalive"] = now_str
+            cfg["keepalive_error"] = f"Tymczasowy błąd serwera Biedronki (HTTP {r.status_code})"
+            _save_config(conn, cfg)
+            return {"alive": None, "status_code": r.status_code, "checked_at": now_str}
+    except Exception as exc:
+        cfg["last_keepalive"] = now_str
+        cfg["keepalive_error"] = f"Błąd połączenia keep-alive: {exc}"
+        _save_config(conn, cfg)
+        return {"alive": None, "error": str(exc), "checked_at": now_str}
 
 
 def _ingest_receipt_bytes(filename: str, content: bytes, raw_source: str = "biedronka_browser") -> Optional[dict]:
@@ -515,14 +594,22 @@ async def sync_receipts(
                 headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
             )
             if r.status_code != 200:
+                cfg["session_expired"] = True
+                cfg["keepalive_error"] = f"HTTP {r.status_code} podczas synchronizacji"
+                _save_config(conn, cfg)
                 raise ValueError(
-                    f"Sesja Moja Biedronka wygasła lub zwróciła HTTP {r.status_code}. Otwórz okno logowania Moja Biedronka ponownie."
+                    f"Sesja Moja Biedronka wygasła lub zwróciła HTTP {r.status_code}. Odśwież sesję w zakładce Lidl & Biedronka."
                 )
+            cookie = _merge_cookies(cookie, r)
+            headers["Cookie"] = cookie
             try:
                 payload = r.json()
             except Exception:
+                cfg["session_expired"] = True
+                cfg["keepalive_error"] = "Sesja wygasła (przekierowanie na stronę logowania)"
+                _save_config(conn, cfg)
                 raise ValueError(
-                    "Sesja Moja Biedronka wygasła (przekierowanie na stronę logowania). Kliknij „Otwórz okno logowania Moja Biedronka”."
+                    "Sesja Moja Biedronka wygasła (przekierowanie na stronę logowania). Odśwież sesję w zakładce Lidl & Biedronka."
                 )
             recs = payload.get("Receipts") if isinstance(payload, dict) else None
             if not recs:
@@ -597,6 +684,10 @@ async def sync_receipts(
 
         matched += rematch_all_receipts(conn)
 
+    cfg["cookie"] = cookie
+    cfg["session_expired"] = False
+    cfg["keepalive_error"] = None
+    cfg["last_keepalive"] = time.strftime("%Y-%m-%d %H:%M:%S")
     cfg["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _save_config(conn, cfg)
 

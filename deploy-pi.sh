@@ -16,7 +16,7 @@ echo "==> 1/5 Sprawdzanie połączenia SSH z ${TARGET}..."
 ssh -o ConnectTimeout=10 "$TARGET" "echo 'Połączono z: '\$(hostname)' ('\$(uname -m)')'"
 
 echo "==> 2/5 Sprawdzanie / instalacja Docker na Raspberry Pi..."
-ssh "$TARGET" bash -s <<'REMOTE_DOCKER'
+ssh -t "$TARGET" 'bash -c '\''
 set -euo pipefail
 if ! command -v docker >/dev/null 2>&1; then
   echo "Instaluję Docker (oficjalny skrypt get.docker.com)..."
@@ -28,7 +28,7 @@ if ! docker compose version >/dev/null 2>&1; then
   echo "Instaluję docker-compose-plugin..."
   sudo apt-get update && sudo apt-get install -y docker-compose-plugin
 fi
-REMOTE_DOCKER
+'\'''
 
 echo "==> 3/5 Tworzenie struktury katalogów ${REMOTE_DIR}/data/files/paragony..."
 ssh "$TARGET" "mkdir -p ${REMOTE_DIR}/app ${REMOTE_DIR}/data/files/paragony"
@@ -62,7 +62,7 @@ if [ -d "${LOCAL_DIR}/paragony" ]; then
 fi
 
 echo "==> 5/5 Budowanie i uruchamianie kontenera Docker na Raspberry Pi..."
-ssh "$TARGET" "cd ${REMOTE_DIR} && (docker compose up -d --build || sudo docker compose up -d --build)"
+ssh -t "$TARGET" "cd ${REMOTE_DIR} && (docker compose up -d --build 2>/dev/null || sudo docker compose up -d --build)"
 
 PI_IP="$(ssh "$TARGET" "hostname -I | awk '{print \$1}'")"
 echo ""

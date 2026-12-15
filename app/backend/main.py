@@ -106,11 +106,13 @@ logger = logging.getLogger("budget")
 auto_sync_state: dict[str, Any] = {
     "enabled": os.environ.get("AUTO_SYNC_ENABLED", "true").lower() in ("1", "true", "yes"),
     "hour": int(os.environ.get("AUTO_SYNC_HOUR", "7")),
+    "keepalive_minutes": int(os.environ.get("BIEDRONKA_KEEPALIVE_MINUTES", "25")),
     "last_run": None,
     "next_run": None,
     "last_result": None,
 }
 _auto_sync_task: Optional[asyncio.Task] = None
+_keepalive_task: Optional[asyncio.Task] = None
 
 
 async def run_auto_sync_once() -> dict:
@@ -168,9 +170,28 @@ async def _auto_sync_loop() -> None:
             await asyncio.sleep(300)
 
 
+async def _biedronka_keepalive_loop() -> None:
+    interval_sec = max(300, int(auto_sync_state["keepalive_minutes"]) * 60)
+    # Wait briefly on startup then ping immediately to check session health
+    await asyncio.sleep(10)
+    while True:
+        try:
+            with db_session() as conn:
+                res = await biedronka_conn.keepalive_ping(conn)
+            logger.info("Biedronka keep-alive: %s", res)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Biedronka keep-alive error: %s", exc)
+        try:
+            await asyncio.sleep(interval_sec)
+        except asyncio.CancelledError:
+            break
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
-    global _auto_sync_task
+    global _auto_sync_task, _keepalive_task
     init_db()
     with db_session() as conn:
         tx_count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
@@ -179,12 +200,15 @@ async def on_startup() -> None:
         scan_budget_folder()
     if auto_sync_state["enabled"]:
         _auto_sync_task = asyncio.create_task(_auto_sync_loop())
+        _keepalive_task = asyncio.create_task(_biedronka_keepalive_loop())
 
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     if _auto_sync_task and not _auto_sync_task.done():
         _auto_sync_task.cancel()
+    if _keepalive_task and not _keepalive_task.done():
+        _keepalive_task.cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -1519,6 +1543,12 @@ async def biedronka_browser_scan() -> dict:
 @app.post("/api/connectors/biedronka/browser/stop")
 async def biedronka_browser_stop() -> dict:
     return await biedronka_conn.close_browser_login()
+
+
+@app.post("/api/connectors/biedronka/keepalive")
+async def biedronka_keepalive_now() -> dict:
+    with db_session() as conn:
+        return await biedronka_conn.keepalive_ping(conn)
 
 
 @app.post("/api/connectors/biedronka/sync")

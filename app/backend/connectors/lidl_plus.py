@@ -69,6 +69,8 @@ def get_status(conn: sqlite3.Connection) -> dict:
     return {
         "provider": "lidl",
         "connected": has_refresh or has_access,
+        "session_expired": bool(cfg.get("session_expired", False)),
+        "last_error": cfg.get("last_error"),
         "country": cfg.get("country", "PL"),
         "last_sync": cfg.get("last_sync"),
         "endpoints": [LIDL_AUTH_URL, LIDL_TOKEN_URL, LIDL_TICKETS_BASE],
@@ -197,6 +199,9 @@ async def _ensure_access_token(conn: sqlite3.Connection, client: httpx.AsyncClie
         headers=LIDL_TOKEN_HEADERS,
     )
     if resp.status_code != 200:
+        cfg["session_expired"] = True
+        cfg["last_error"] = f"Odświeżanie tokena nie powiodło się (HTTP {resp.status_code})"
+        _save_config(conn, cfg)
         raise ValueError(f"Nie udało się odświeżyć tokena Lidl ({resp.status_code}): {resp.text[:250]}")
 
     tok = resp.json()
@@ -204,6 +209,8 @@ async def _ensure_access_token(conn: sqlite3.Connection, client: httpx.AsyncClie
     if tok.get("refresh_token"):
         cfg["refresh_token"] = tok["refresh_token"]
     cfg["expires_at"] = time.time() + int(tok.get("expires_in", 3600)) - 60
+    cfg["session_expired"] = False
+    cfg["last_error"] = None
     _save_config(conn, cfg)
     return cfg["access_token"], country
 

@@ -228,6 +228,29 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
     onDataChanged();
   };
 
+  const checkBiedronkaKeepalive = async () => {
+    setErrorMsg(null);
+    setBiedBusy(true);
+    try {
+      const res = await api.post<{ alive?: boolean; session_expired?: boolean; cookie_rotated?: boolean }>(
+        '/connectors/biedronka/keepalive'
+      );
+      if (res.session_expired) {
+        onNotify('Sesja Moja Biedronka wygasła — wklej nowe ciasteczko Cookie poniżej.');
+      } else if (res.alive) {
+        onNotify(
+          res.cookie_rotated
+            ? 'Sesja Moja Biedronka aktywna (ciasteczko automatycznie odświeżone!).'
+            : 'Sesja Moja Biedronka aktywna i zdrowa.'
+        );
+      }
+      loadAll();
+      onDataChanged();
+    } finally {
+      setBiedBusy(false);
+    }
+  };
+
   const syncBiedronka = async () => {
     setErrorMsg(null);
     setBiedBusy(true);
@@ -482,8 +505,20 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
                       Portal <code>moja.biedronka.pl</code> (logowanie chronione przez Cloudflare Turnstile + kod SMS)
                     </p>
                   </div>
-                  <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-300">
-                    Import e-paragonów
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                      status?.biedronka.session_expired
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : status?.biedronka.connected
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {status?.biedronka.session_expired
+                      ? 'Sesja wygasła!'
+                      : status?.biedronka.connected
+                        ? 'Sesja aktywna'
+                        : 'Niepołączono'}
                   </span>
                 </div>
 
@@ -536,14 +571,23 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
                       <div className="space-y-2">
                         <div className="flex flex-wrap gap-2">
                           {status?.biedronka.connected && (
-                            <button
-                              onClick={syncBiedronka}
-                              disabled={biedBusy}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                            >
-                              <RefreshCw className={`h-3.5 w-3.5 ${biedBusy ? 'animate-spin' : ''}`} />
-                              Synchronizuj paragony Biedronka
-                            </button>
+                            <>
+                              <button
+                                onClick={syncBiedronka}
+                                disabled={biedBusy}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                              >
+                                <RefreshCw className={`h-3.5 w-3.5 ${biedBusy ? 'animate-spin' : ''}`} />
+                                Synchronizuj paragony Biedronka
+                              </button>
+                              <button
+                                onClick={checkBiedronkaKeepalive}
+                                disabled={biedBusy}
+                                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                              >
+                                Sprawdź sesję (keep-alive)
+                              </button>
+                            </>
                           )}
                           <button
                             onClick={startBiedronkaBrowser}
@@ -558,15 +602,29 @@ export function ReceiptsView({ refreshKey, onNotify, onDataChanged }: Props) {
                             {biedBusy
                               ? 'Uruchamiam...'
                               : status?.biedronka.connected
-                                ? 'Odśwież logowanie w Chromium'
+                                ? 'Odśwież logowanie (Chromium)'
                                 : 'Otwórz okno logowania Moja Biedronka'}
                           </button>
                         </div>
-                        {status?.biedronka.last_sync && (
-                          <p className="text-[11px] text-slate-400">
-                            Ostatnia synchronizacja: <strong className="text-slate-200">{status.biedronka.last_sync}</strong>
-                          </p>
+                        {status?.biedronka.session_expired && (
+                          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-200">
+                            <strong>Uwaga:</strong> {status.biedronka.keepalive_error || 'Sesja wygasła.'} Rozwiń sekcję „Odśwież sesję zdalnie” poniżej i wklej świeże Cookie z <code>moja.biedronka.pl</code>.
+                          </div>
                         )}
+                        <div className="space-y-0.5 text-[11px] text-slate-400">
+                          {status?.biedronka.last_sync && (
+                            <div>
+                              Ostatnia synchronizacja:{' '}
+                              <strong className="text-slate-200">{status.biedronka.last_sync}</strong>
+                            </div>
+                          )}
+                          <div>
+                            Keep-alive (co {status?.auto_sync?.keepalive_minutes ?? 25} min):{' '}
+                            <strong className={status?.biedronka.session_expired ? 'text-rose-300' : 'text-emerald-300'}>
+                              {status?.biedronka.last_keepalive || 'czeka na pierwszy ping'}
+                            </strong>
+                          </div>
+                        </div>
                         {status?.biedronka.browser?.message && (
                           <p className="text-[11px] text-slate-400">{status.biedronka.browser.message}</p>
                         )}

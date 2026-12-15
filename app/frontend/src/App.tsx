@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   CalendarClock,
   CreditCard,
@@ -12,6 +13,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { api } from './lib/api';
+import type { ConnectorStatus } from './types';
 import { BudgetView } from './components/BudgetView';
 import { CategoriesView } from './components/CategoriesView';
 import { DashboardView } from './components/DashboardView';
@@ -37,6 +39,20 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState<number>(0);
   const [toast, setToast] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [connStatus, setConnStatus] = useState<ConnectorStatus | null>(null);
+
+  useEffect(() => {
+    const fetchStatus = () => {
+      api.get<ConnectorStatus>('/connectors/status').then(setConnStatus).catch(() => {});
+    };
+    fetchStatus();
+    const iv = setInterval(fetchStatus, 60000);
+    return () => clearInterval(iv);
+  }, [refreshKey]);
+
+  const expiredProviders: string[] = [];
+  if (connStatus?.biedronka?.session_expired) expiredProviders.push('Moja Biedronka');
+  if (connStatus?.lidl?.session_expired) expiredProviders.push('Lidl Plus');
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -132,6 +148,25 @@ export default function App() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-5 sm:p-7">
+          {expiredProviders.length > 0 && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-sm text-amber-100">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
+                <div>
+                  <strong>Wygasła sesja: {expiredProviders.join(' i ')}</strong>
+                  <span className="ml-2 text-xs text-amber-200/90">
+                    Automatyczna synchronizacja paragonów wymaga odświeżenia sesji.
+                  </span>
+                </div>
+              </div>
+              <button
+                onClick={() => setActiveTab('receipts')}
+                className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+              >
+                Odśwież połączenie →
+              </button>
+            </div>
+          )}
           {activeTab === 'dashboard' && (
             <DashboardView onNavigate={setActiveTab} refreshKey={refreshKey} />
           )}

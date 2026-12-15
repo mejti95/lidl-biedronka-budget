@@ -199,6 +199,8 @@ export interface ConnectorStatus {
   lidl: {
     provider: string;
     connected: boolean;
+    session_expired?: boolean;
+    last_error?: string | null;
     country: string;
     last_sync: string | null;
     endpoints: string[];
@@ -207,7 +209,11 @@ export interface ConnectorStatus {
   biedronka: {
     provider: string;
     connected: boolean;
+    has_cookie?: boolean;
     has_browser_profile?: boolean;
+    session_expired?: boolean;
+    last_keepalive?: string | null;
+    keepalive_error?: string | null;
     custom_endpoint: string;
     last_sync: string | null;
     endpoints: string[];
@@ -223,6 +229,7 @@ export interface ConnectorStatus {
   auto_sync?: {
     enabled: boolean;
     hour: number;
+    keepalive_minutes?: number;
     last_run: string | null;
     next_run: string | null;
   };
