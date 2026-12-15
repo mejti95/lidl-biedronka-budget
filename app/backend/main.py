@@ -756,6 +756,7 @@ def list_transactions(
     section: str = "D",
     exclude_transfers: bool = False,
     store_filter: Optional[str] = None,
+    sort_by: str = "date_desc",
     limit: int = 500,
     offset: int = 0,
 ) -> dict:
@@ -807,6 +808,13 @@ def list_transactions(
             params,
         ).fetchone()[0]
 
+        order_sql = {
+            "date_desc": "t.tx_date DESC, t.id DESC",
+            "date_asc": "t.tx_date ASC, t.id ASC",
+            "amount_asc": "t.amount ASC, t.tx_date DESC, t.id DESC",
+            "amount_desc": "t.amount DESC, t.tx_date DESC, t.id DESC",
+        }.get(sort_by, "t.tx_date DESC, t.id DESC")
+
         rows = conn.execute(
             f"""
             SELECT t.*, c.name AS category_name, c.color AS category_color,
@@ -819,7 +827,7 @@ def list_transactions(
             LEFT JOIN statements s ON s.id = t.statement_id
             LEFT JOIN receipts r ON r.matched_transaction_id = t.id
             WHERE {where_sql}
-            ORDER BY t.tx_date DESC, t.id DESC
+            ORDER BY {order_sql}
             LIMIT ? OFFSET ?
             """,
             [*params, limit, offset],

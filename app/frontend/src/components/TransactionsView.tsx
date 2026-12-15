@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Receipt as ReceiptIcon, Search, Sparkles, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Receipt as ReceiptIcon, Search, Sparkles, X } from 'lucide-react';
 import { api, formatMonthPL, formatPLN } from '../lib/api';
 import type { Category, Receipt, ReceiptItem, Statement, Transaction } from '../types';
 
@@ -21,6 +21,7 @@ export function TransactionsView({ refreshKey, onNotify }: Props) {
   const [search, setSearch] = useState('');
   const [excludeTransfers, setExcludeTransfers] = useState(false);
   const [section, setSection] = useState('D');
+  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'amount_asc' | 'amount_desc'>('date_desc');
   const [loading, setLoading] = useState(false);
 
   // Receipt preview modal
@@ -36,6 +37,7 @@ export function TransactionsView({ refreshKey, onNotify }: Props) {
     const qs = new URLSearchParams({
       section,
       exclude_transfers: String(excludeTransfers),
+      sort_by: sortBy,
       limit: '500',
     });
     if (month !== 'all') qs.set('month', month);
@@ -60,7 +62,15 @@ export function TransactionsView({ refreshKey, onNotify }: Props) {
   useEffect(() => {
     const t = setTimeout(loadTransactions, 150);
     return () => clearTimeout(t);
-  }, [month, categoryId, storeFilter, search, excludeTransfers, section, refreshKey]);
+  }, [month, categoryId, storeFilter, search, excludeTransfers, section, sortBy, refreshKey]);
+
+  const toggleSort = (field: 'date' | 'amount') => {
+    if (field === 'date') {
+      setSortBy((cur) => (cur === 'date_desc' ? 'date_asc' : 'date_desc'));
+    } else {
+      setSortBy((cur) => (cur === 'amount_asc' ? 'amount_desc' : 'amount_asc'));
+    }
+  };
 
   const handleCategoryChange = async (tx: Transaction, newCatId: number, withRule = false) => {
     const pattern = withRule ? tx.merchant_clean.split(' ').slice(0, 2).join(' ') : undefined;
@@ -172,15 +182,31 @@ export function TransactionsView({ refreshKey, onNotify }: Props) {
           <option value="biedronka">Tylko Biedronka</option>
         </select>
 
-        <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300 sm:col-span-2 lg:col-span-5">
-          <input
-            type="checkbox"
-            checked={excludeTransfers}
-            onChange={(e) => setExcludeTransfers(e.target.checked)}
-            className="h-3.5 w-3.5 rounded accent-emerald-500"
-          />
-          Ukryj transfery (Revolut / Spłata karty)
-        </label>
+        <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2 lg:col-span-5">
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={excludeTransfers}
+              onChange={(e) => setExcludeTransfers(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-emerald-500"
+            />
+            Ukryj transfery (Revolut / Spłata karty)
+          </label>
+
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <span>Sortuj:</span>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="date_desc">Data: od najnowszych</option>
+              <option value="date_asc">Data: od najstarszych</option>
+              <option value="amount_asc">Kwota: od najmniejszej</option>
+              <option value="amount_desc">Kwota: od największej</option>
+            </select>
+          </div>
+        </div>
       </div>
 
       {/* Transactions Table */}
@@ -189,11 +215,39 @@ export function TransactionsView({ refreshKey, onNotify }: Props) {
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-800 bg-slate-900/70 text-xs uppercase text-slate-400">
               <tr>
-                <th className="px-4 py-3">Data</th>
+                <th
+                  onClick={() => toggleSort('date')}
+                  className="cursor-pointer select-none px-4 py-3 hover:text-emerald-300"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    Data
+                    {sortBy === 'date_desc' ? (
+                      <ArrowDown className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : sortBy === 'date_asc' ? (
+                      <ArrowUp className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <ArrowUpDown className="h-3.5 w-3.5 text-slate-600" />
+                    )}
+                  </span>
+                </th>
                 <th className="px-4 py-3">Sklep / Opis</th>
                 <th className="px-4 py-3">Kategoria</th>
                 <th className="px-4 py-3">Paragon</th>
-                <th className="px-4 py-3 text-right">Kwota</th>
+                <th
+                  onClick={() => toggleSort('amount')}
+                  className="cursor-pointer select-none px-4 py-3 text-right hover:text-emerald-300"
+                >
+                  <span className="inline-flex items-center justify-end gap-1">
+                    Kwota
+                    {sortBy === 'amount_asc' ? (
+                      <ArrowUp className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : sortBy === 'amount_desc' ? (
+                      <ArrowDown className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <ArrowUpDown className="h-3.5 w-3.5 text-slate-600" />
+                    )}
+                  </span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
