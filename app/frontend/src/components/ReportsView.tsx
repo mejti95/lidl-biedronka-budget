@@ -245,7 +245,7 @@ export function ReportsView({ refreshKey, onNotify }: Props) {
         <div>
           <h1 className="text-2xl font-semibold text-white">Raporty Miesięczne</h1>
           <p className="text-sm text-slate-400">
-            Automatyczne podsumowania zakończonych miesięcy (2. dnia każdego miesiąca) · porównanie m/m, anomalie, inflacja cen i komentarz AI
+            Generowane automatycznie po wrzuceniu nowego wyciągu PDF z karty · porównanie m/m, anomalie, inflacja cen i komentarz AI
           </p>
         </div>
 

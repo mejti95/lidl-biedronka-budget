@@ -44,9 +44,12 @@ export function ImportView({ refreshKey, onNotify, onDataChanged }: Props) {
         pdfs: unknown[];
         csvs: unknown[];
         receipts: unknown[];
+        reports_generated?: Array<{ month: string }>;
         errors: string[];
       }>('/import/upload', files);
-      const msg = `Zaimportowano: ${res.pdfs.length} wyciągów PDF, ${res.csvs.length} plików CSV, ${res.receipts.length} paragonów.`;
+      const repList = (res.reports_generated || []).map((r) => r.month).join(', ');
+      const repNote = repList ? ` · Automatycznie wygenerowano raport za: ${repList}!` : '';
+      const msg = `Zaimportowano: ${res.pdfs.length} wyciągów PDF, ${res.csvs.length} plików CSV, ${res.receipts.length} paragonów${repNote}`;
       setLastResult(res.errors.length ? `${msg} Błędy: ${res.errors.join(', ')}` : msg);
       onNotify(msg);
       onDataChanged();

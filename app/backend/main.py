@@ -157,19 +157,6 @@ async def run_auto_sync_once() -> dict:
         except Exception as exc:
             res["market_quotes"] = {"error": str(exc)}
 
-    # Auto-generate report for the previous completed month once we're past day 1
-    now_dt = datetime.now()
-    if now_dt.day >= 2:
-        prev_ym = reports_svc.prev_month_str(now_dt.strftime("%Y-%m"))
-        with db_session() as conn:
-            exists = conn.execute("SELECT 1 FROM monthly_reports WHERE month = ?", (prev_ym,)).fetchone()
-            if not exists:
-                try:
-                    await reports_svc.generate_and_save_report(conn, prev_ym, use_ai=True)
-                    res["auto_report_generated"] = prev_ym
-                except Exception as exc:
-                    res["auto_report_error"] = str(exc)
-
     auto_sync_state["last_run"] = res["ran_at"]
     auto_sync_state["last_result"] = res
     logger.info("Auto-sync finished: %s", res)
@@ -2155,8 +2142,18 @@ def export_monthly_report_markdown(month: str) -> PlainTextResponse:
 
 
 @app.post("/api/import/scan-folder")
-def api_scan_folder() -> dict:
-    return scan_budget_folder()
+async def api_scan_folder() -> dict:
+    res = scan_budget_folder()
+    # Auto-generate monthly report for any newly imported Pekao PDF statement
+    generated_reports = []
+    for pdf_res in res.get("pdfs") or []:
+        if (pdf_res.get("inserted") or 0) > 0 and pdf_res.get("period_start"):
+            ym = str(pdf_res["period_start"])[:7]
+            with db_session() as conn:
+                await reports_svc.generate_and_save_report(conn, ym, use_ai=True)
+            generated_reports.append(ym)
+    res["reports_generated"] = generated_reports
+    return res
 
 
 @app.post("/api/import/upload")
@@ -2164,7 +2161,14 @@ async def upload_files(
     files: list[UploadFile] = File(...),
     store_hint: Optional[str] = Query(None),
 ) -> dict:
-    summary = {"pdfs": [], "csvs": [], "receipts": [], "errors": []}
+    summary: dict[str, Any] = {
+        "pdfs": [],
+        "csvs": [],
+        "receipts": [],
+        "reports_generated": [],
+        "errors": [],
+    }
+    months_to_report: list[str] = []
 
     with db_session() as conn:
         for uf in files:
@@ -2203,6 +2207,10 @@ async def upload_files(
                                 dest.write_bytes(content)
                             res = import_pekao_pdf(conn, tmp_path, filename_override=fname)
                             summary["pdfs"].append(res)
+                            if res.get("period_start"):
+                                ym = str(res["period_start"])[:7]
+                                if ym not in months_to_report:
+                                    months_to_report.append(ym)
                         else:
                             parsed = parse_polish_receipt_pdf(tmp_path, store_hint=store_hint)
                             res = save_receipt(conn, parsed, raw_source="pdf_import")
@@ -2227,6 +2235,17 @@ async def upload_files(
                 summary["errors"].append(f"{fname}: {exc}")
 
         rematch_all_receipts(conn)
+
+    # Automatically generate monthly report(s) for newly uploaded Bank Pekao statement(s)
+    for ym in months_to_report:
+        try:
+            with db_session() as conn:
+                rep = await reports_svc.generate_and_save_report(conn, ym, use_ai=True)
+            summary["reports_generated"].append(
+                {"month": ym, "ai_source": rep.get("ai_source"), "ai_error": rep.get("ai_error")}
+            )
+        except Exception as exc:
+            summary["errors"].append(f"Raport {ym}: {exc}")
 
     return summary
 
